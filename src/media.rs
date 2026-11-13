@@ -27,8 +27,14 @@ pub struct PcPlayer {
     pub volume: i64,
 }
 
-/// `playerctl -F`, пока нужен; гасится вместе с группой процессов
+/// долгоживущий помощник (`playerctl -F`, `wl-paste --watch`), пока нужен; гасится вместе с группой процессов
 pub struct Watch(Child);
+
+impl Watch {
+    pub fn new(c: Child) -> Watch {
+        Watch(c)
+    }
+}
 
 impl Drop for Watch {
     fn drop(&mut self) {
@@ -122,6 +128,7 @@ impl Hub {
         } else if !want {
             self.media_watch = None;
         }
+        self.clip_sync();
     }
 
     pub fn pc_media_changed(&mut self, p: PcPlayer) {

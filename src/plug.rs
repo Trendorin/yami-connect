@@ -276,6 +276,31 @@ impl Hub {
         copy(&text);
     }
 
+    /// clipOut: следить за буфером, пока на связи сопряжённое устройство, что его принимает
+    pub fn clip_sync(&mut self) {
+        let want = self.cfg.clip_out && have("wl-paste") && self.devs.values().any(|d| d.online() && self.paired(&d.id) && d.peer.takes("kdeconnect.clipboard"));
+        if want && self.clip_watch.is_none() {
+            self.clip_watch = clip_watch(self.tx.clone());
+        } else if !want {
+            self.clip_watch = None;
+        }
+    }
+
+    /// здесь скопировали: на все устройства, где буфер другой (своё же эхо с телефона не отправляется)
+    pub fn local_clip(&mut self, text: String) {
+        if !self.cfg.clip_out || text.is_empty() || text.len() > 1 << 20 {
+            return;
+        }
+        let p = Packet::new("kdeconnect.clipboard", json!({"content": text}));
+        let ids: Vec<String> = self.devs.values().filter(|d| d.online() && self.paired(&d.id) && d.clip != text).map(|d| d.id.clone()).collect();
+        for id in ids {
+            if let Some(d) = self.devs.get_mut(&id) {
+                d.clip = text.clone();
+                d.send(&p);
+            }
+        }
+    }
+
     /// здешний буфер — на телефон (кнопка или клавиша)
     pub fn send_clip(&mut self, id: &str) -> Result<(), String> {
         let text = output("wl-paste", &["--no-newline", "--type", "text"]);
@@ -522,4 +547,38 @@ mod tests {
         assert!(!super::ufw_opens(r, "tcp", 1716));
         assert!(super::ufw_opens("-A ufw-user-input -p tcp --dport 1716 -j ACCEPT", "tcp", 1716));
     }
+}
+
+/// `wl-paste --watch`: при каждом новом тексте в буфере — он сам и ноль после (граница записей)
+fn clip_watch(tx: std::sync::mpsc::Sender<Ev>) -> Option<crate::media::Watch> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    let mut c = Command::new("wl-paste").args(["--type", "text", "--watch", "sh", "-c", "head -c 1048577; printf '\\0'"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).process_group(0).spawn().ok()?;
+    let mut out = c.stdout.take()?;
+    std::thread::Builder::new()
+        .name("clipboard".into())
+        .spawn(move || {
+            let mut acc = Vec::new();
+            let mut buf = [0u8; 8192];
+            // первая запись — то, что в буфере уже было: её не шлём
+            let mut first = true;
+            while let Ok(n) = out.read(&mut buf) {
+                if n == 0 {
+                    return;
+                }
+                for &b in &buf[..n] {
+                    if b == 0 {
+                        let text = String::from_utf8_lossy(&acc).to_string();
+                        acc.clear();
+                        if !std::mem::take(&mut first) && tx.send(Ev::LocalClip(text)).is_err() {
+                            return;
+                        }
+                    } else if acc.len() <= 1 << 20 {
+                        acc.push(b);
+                    }
+                }
+            }
+        })
+        .ok()?;
+    Some(crate::media::Watch::new(c))
 }

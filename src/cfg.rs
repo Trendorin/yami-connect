@@ -8,6 +8,8 @@ use yami_px::paths;
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Cfg {
+    /// служба включена (выключатель во вкладке шелла: выключенная выходит сразу)
+    pub enabled: bool,
     /// как этот компьютер виден на телефоне; пусто — имя хоста
     pub name: String,
     /// куда класть присланное; пусто — «Загрузки»
@@ -47,6 +49,7 @@ pub struct Command {
 impl Default for Cfg {
     fn default() -> Cfg {
         Cfg {
+            enabled: true,
             name: String::new(),
             download_dir: String::new(),
             open_received: false,

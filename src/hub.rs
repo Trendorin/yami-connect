@@ -33,6 +33,8 @@ pub enum Ev {
     Mount(String, Result<PathBuf, String>),
     /// здешний плеер поменялся: телефон, что им управляет, узнает
     PcMedia(crate::media::PcPlayer),
+    /// здесь скопировали текст (слежение за буфером при clipOut)
+    LocalClip(String),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -186,6 +188,7 @@ pub struct Hub {
     /// здешние плееры для пульта на телефоне (следит медиа-нить)
     pub pc_players: Vec<crate::media::PcPlayer>,
     pub media_watch: Option<crate::media::Watch>,
+    pub clip_watch: Option<crate::media::Watch>,
     pub last_battery: Option<(i64, bool)>,
     battery_at: Instant,
     /// файрвол закрыл порты: команда, что откроет (показывает шелл)
@@ -225,6 +228,10 @@ pub fn run() -> i32 {
         }
     };
     let cfg = Cfg::load();
+    if !cfg.enabled {
+        let _ = std::fs::remove_file(ipc::path());
+        return 0;
+    }
     let ident = Ident { id: me.id.clone(), name: cfg.device_name(), kind: crate::cfg::device_type().into() };
     let lan = match Lan::start(ctx.clone(), ident, tx.clone()) {
         Ok(l) => l,
@@ -265,6 +272,7 @@ pub fn run() -> i32 {
         ringing: None,
         pc_players: vec![],
         media_watch: None,
+        clip_watch: None,
         last_battery: None,
         battery_at: Instant::now(),
         firewall: crate::plug::firewall_hint(),
@@ -389,6 +397,7 @@ impl Hub {
             Ev::Icon(dev, key, path) => self.note_icon(&dev, &key, path),
             Ev::Mount(dev, r) => self.mounted(&dev, r),
             Ev::PcMedia(p) => self.pc_media_changed(p),
+            Ev::LocalClip(t) => self.local_clip(t),
         }
     }
 
@@ -866,6 +875,12 @@ impl Hub {
                 Ok(())
             }
             "ring" => need(self.ring(&id)),
+            "mute" => {
+                if let Some(d) = self.devs.get(&id) {
+                    d.send(&Packet::new("kdeconnect.telephony.request_mute", json!({})));
+                }
+                Ok(())
+            }
             "poke" => need(self.poke(&id, cmd["text"].as_str().unwrap_or(""))),
             "send" => {
                 let files: Vec<PathBuf> = cmd["files"].as_array().map(|a| a.iter().filter_map(|f| f.as_str()).map(PathBuf::from).collect()).unwrap_or_default();
@@ -910,6 +925,10 @@ impl Hub {
     fn reload(&mut self) {
         let old = self.cfg.clone();
         self.cfg = Cfg::load();
+        if !self.cfg.enabled {
+            self.quit = true;
+            return;
+        }
         self.firewall = crate::plug::firewall_hint();
         if self.cfg.device_name() != old.device_name() {
             self.lan.set_name(&self.cfg.device_name());
