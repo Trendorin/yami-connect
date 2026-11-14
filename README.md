@@ -22,8 +22,11 @@ this computer.
   from the phone.
 
 Everything goes over your own network, encrypted (TLS with a certificate on both sides), and only with
-paired devices: pairing shows the same code on both screens. The service sleeps when nothing happens and
-takes a few megabytes.
+paired devices: pairing shows the same code on both screens. What the phone sends never runs here: a
+received file opens by itself only when you allow it and it is a picture, video, music or a PDF, a link only
+when it is http(s), and only the commands you listed run. All the protections:
+[SECURITY.md](https://github.com/Trendorin/yami/blob/main/docs/SECURITY.md#surfaces). The service sleeps
+when nothing happens and takes a few megabytes.
 
 ## Install
 

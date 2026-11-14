@@ -620,7 +620,7 @@ impl Hub {
                     if paired {
                         self.forget(id, false);
                     }
-                    if (ts - now_s()).abs() > 1800 {
+                    if ts.saturating_sub(now_s()).unsigned_abs() > 1800 {
                         self.pair_failed(id, &tr("часы на устройствах расходятся больше чем на полчаса"));
                         return;
                     }
@@ -1039,7 +1039,7 @@ impl Hub {
                     let (name, open, dev) = (x.name.clone(), x.open, x.dev.clone());
                     let from = self.devs.get(&dev).map(|d| d.name.clone()).unwrap_or_default();
                     if open && self.cfg.open_received {
-                        crate::plug::open(&path);
+                        crate::plug::open_received(&path);
                     }
                     let n = self.nt.show(&Note {
                         summary: &tf!("{}: файл получен", "{}: file received", "{}: arquivo recebido", from),

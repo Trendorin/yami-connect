@@ -25,14 +25,60 @@ pub fn output(cmd: &str, args: &[&str]) -> String {
     Command::new(cmd).args(args).stdin(Stdio::null()).stderr(Stdio::null()).env("LC_ALL", "C").output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default()
 }
 
+/// открыть присланный файл по кнопке «открыть»: то, что может само что-то запустить (ярлык .desktop,
+/// скрипт, программа, страница, файл без расширения), не открывается, а показывается в папке —
+/// имя вроде «счёт.pdf.desktop» не должно стать запуском по одному нажатию
 pub fn open(p: &Path) {
+    if runs_code(p) {
+        return show_in_folder(p);
+    }
     spawn(Command::new("xdg-open").arg(p));
 }
 
-/// только ссылки из сети и почта: присланное с телефона не запускает программы
-pub fn open_url(u: &str) {
+/// открыть само, без нажатия (телефон попросил «открыть на компьютере», openReceived): только
+/// картинки, видео, музыка и PDF, остальное ждёт кнопки в уведомлении
+pub fn open_received(p: &Path) {
+    if passive(p) {
+        spawn(Command::new("xdg-open").arg(p));
+    }
+}
+
+fn ext(p: &Path) -> String {
+    p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).unwrap_or_default()
+}
+
+/// файлы, что только показываются (их программы ничего не исполняют)
+fn passive(p: &Path) -> bool {
+    matches!(
+        ext(p).as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "avif" | "heic" | "heif" | "tif" | "tiff" | "mp4" | "mkv" | "webm" | "mov" | "m4v" | "3gp" | "avi" | "mp3" | "ogg" | "oga" | "opus" | "flac" | "m4a" | "aac" | "wav" | "pdf"
+    )
+}
+
+/// может ли файл при открытии что-то запустить: ярлыки, скрипты, программы, пакеты, страницы
+/// (у них свой код и доступ к соседним файлам) и файлы без расширения (бинарник ELF)
+fn runs_code(p: &Path) -> bool {
+    let e = ext(p);
+    e.is_empty()
+        || matches!(
+            e.as_str(),
+            "desktop" | "sh" | "bash" | "zsh" | "fish" | "csh" | "ksh" | "command" | "py" | "pyc" | "pl" | "rb" | "php" | "lua" | "js" | "mjs" | "jar" | "appimage" | "run" | "bin" | "elf" | "so" | "exe" | "msi" | "bat" | "cmd" | "com" | "ps1" | "vbs" | "deb" | "rpm" | "flatpak" | "flatpakref" | "flatpakrepo" | "snap" | "html" | "htm" | "xhtml" | "shtml" | "svg" | "svgz" | "mht" | "mhtml" | "url" | "lnk" | "kdl" | "service" | "timer"
+        )
+}
+
+/// ссылка, что можно открыть: только http(s), одной строкой без пробелов и управляющих знаков.
+/// mailto: не берётся: у почтовых программ бывает `?attach=` — письмо с файлом этого компьютера
+pub fn web_link(u: &str) -> Option<&str> {
     let u = u.trim();
-    if u.starts_with("https://") || u.starts_with("http://") || u.starts_with("mailto:") {
+    let head = |n: usize| u.as_bytes().get(..n).map(|b| b.to_ascii_lowercase());
+    let web = head(8).as_deref() == Some(b"https://") || head(7).as_deref() == Some(b"http://");
+    let ok = web && u.len() <= 8192 && !u.chars().any(|c| c.is_whitespace() || c.is_control());
+    ok.then_some(u)
+}
+
+/// только ссылки из сети: присланное с телефона не запускает программы
+pub fn open_url(u: &str) {
+    if let Some(u) = web_link(u) {
         spawn(Command::new("xdg-open").arg(u));
     }
 }
@@ -61,8 +107,7 @@ pub fn is_image(p: &Path) -> bool {
 
 /// ссылка ли это целиком (одна строка, http/https)
 pub fn link_of(text: &str) -> Option<String> {
-    let t = text.trim();
-    (!t.contains(char::is_whitespace) && (t.starts_with("https://") || t.starts_with("http://"))).then(|| t.to_string())
+    web_link(text).map(String::from)
 }
 
 pub fn unmount(p: &Path) {
@@ -345,8 +390,10 @@ impl Hub {
         if !self.cfg.volume_remote {
             return;
         }
+        // имя выхода — то, что телефон получил от нас (pactl list sinks): «-…» стал бы ключом pactl
+        // (`--server=` увёл бы его к чужому звуковому серверу), управляющие знаки в нём не бывают
         let name = p.str("name").to_string();
-        if !name.is_empty() {
+        if !name.is_empty() && !name.starts_with('-') && !name.chars().any(char::is_control) && name.len() <= 512 {
             if let Some(v) = p.int("volume") {
                 spawn(Command::new("pactl").args(["set-sink-volume", &name, &v.clamp(0, 98304).to_string()]));
             }
@@ -389,17 +436,21 @@ impl Hub {
         let Some(d) = self.devs.get(id) else { return };
         let Some(addr) = d.addr else { return };
         let (user, port, path) = (p.str("user").to_string(), p.int("port").unwrap_or(0), p.str("path").to_string());
-        if user.is_empty() || port <= 0 || user.contains(['@', ':', '/']) {
+        // имя входа и путь идут в одну строку sshfs «user@host:path»: без разделителей, ключей и
+        // управляющих знаков; порт — настоящий
+        let plain = |s: &str| !s.chars().any(char::is_control) && s.len() <= 1024;
+        if user.is_empty() || !(1..=65535).contains(&port) || user.starts_with('-') || user.contains(['@', ':', '/', ' ']) || !plain(&user) || !plain(&path) {
             return;
         }
         let password = p.str("password").to_string();
         let first = p.strings("multiPaths").into_iter().next().unwrap_or_else(|| path.clone());
-        let at = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("yami-connect").join(id);
+        let at = crate::ipc::run_dir().join("yami-connect").join(id);
         let (tx, id) = (self.tx.clone(), id.to_string());
         std::thread::spawn(move || {
             let r = mount(addr, port, &user, &path, &password, &at).map(|_| {
                 let sub = first.strip_prefix(&path).unwrap_or("").trim_start_matches('/').to_string();
-                if sub.is_empty() {
+                // папка, что показать, — внутри смонтированного телефона, не выше
+                if sub.is_empty() || sub.split('/').any(|c| c == "..") {
                     at.clone()
                 } else {
                     at.join(sub)
@@ -412,7 +463,7 @@ impl Hub {
     pub fn mounted(&mut self, id: &str, r: Result<PathBuf, String>) {
         match r {
             Ok(p) => {
-                let root = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("yami-connect").join(id);
+                let root = crate::ipc::run_dir().join("yami-connect").join(id);
                 if let Some(d) = self.devs.get_mut(id) {
                     d.mount = Some(root);
                 }
@@ -546,6 +597,20 @@ mod tests {
         assert!(super::ufw_opens(r, "udp", 1716));
         assert!(!super::ufw_opens(r, "tcp", 1716));
         assert!(super::ufw_opens("-A ufw-user-input -p tcp --dport 1716 -j ACCEPT", "tcp", 1716));
+    }
+
+    #[test]
+    fn links_and_files() {
+        use std::path::Path;
+        assert_eq!(super::web_link(" https://example.org/a?b=1 "), Some("https://example.org/a?b=1"));
+        assert_eq!(super::web_link("HTTP://Example.org"), Some("HTTP://Example.org"));
+        assert_eq!(super::web_link("http://пример.рф"), Some("http://пример.рф")); // i18n-ok
+        for bad in ["mailto:a@b?attach=/home/u/.ssh/id_ed25519", "file:///etc/passwd", "steam://run/1", "https://a b", "https://a\nb", "javascript:alert(1)", "http:/"] {
+            assert_eq!(super::web_link(bad), None, "{bad}");
+        }
+        assert!(super::runs_code(Path::new("/d/счёт.pdf.desktop")) && super::runs_code(Path::new("/d/a.SH")) && super::runs_code(Path::new("/d/noext"))); // i18n-ok
+        assert!(!super::runs_code(Path::new("/d/a.pdf")) && !super::runs_code(Path::new("/d/a.docx")));
+        assert!(super::passive(Path::new("/d/IMG_1.JPG")) && !super::passive(Path::new("/d/a.docx")) && !super::passive(Path::new("/d/a.desktop")));
     }
 }
 

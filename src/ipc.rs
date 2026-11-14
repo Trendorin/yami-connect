@@ -12,7 +12,15 @@ use std::sync::mpsc::{self, Sender};
 use std::time::Duration;
 
 pub fn path() -> PathBuf {
-    std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("yami-connect.sock")
+    run_dir().join("yami-connect.sock")
+}
+
+/// своя папка времени работы (сокет, точки монтирования телефона). Без XDG_RUNTIME_DIR —
+/// /run/user/UID (она только своя), не /tmp: там сокет или папку с этим именем мог заранее занять
+/// другой пользователь, и шелл говорил бы с ним
+pub fn run_dir() -> PathBuf {
+    // SAFETY: getuid без аргументов
+    std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() })))
 }
 
 /// запрос к хабу: команда и куда ответить

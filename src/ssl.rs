@@ -85,6 +85,7 @@ lib! {
     ctx_key = "SSL_CTX_use_PrivateKey": fn(P, P) -> c_int;
     ctx_verify = "SSL_CTX_set_verify": fn(P, c_int, VerifyCb);
     ctx_ctrl = "SSL_CTX_ctrl": fn(P, c_int, c_long, P) -> c_long;
+    ctx_options = "SSL_CTX_set_options": fn(P, u64) -> u64;
     ssl_new = "SSL_new": fn(P) -> P;
     ssl_free = "SSL_free": fn(P);
     set_fd = "SSL_set_fd": fn(P, c_int) -> c_int;
@@ -106,6 +107,10 @@ const SSL_VERIFY_PEER: c_int = 1;
 const SSL_VERIFY_FAIL_IF_NO_PEER_CERT: c_int = 2;
 const SSL_CTRL_SET_MIN_PROTO_VERSION: c_int = 123;
 const TLS1_2_VERSION: c_long = 0x0303;
+/// без пересогласования внутри соединения (каждое — дорогое рукопожатие: чужой с этой сети гонял бы
+/// процессор, не отключаясь) и без сжатия (CRIME)
+const SSL_OP_NO_COMPRESSION: u64 = 1 << 17;
+const SSL_OP_NO_RENEGOTIATION: u64 = 1 << 30;
 const SSL_ERROR_WANT_READ: c_int = 2;
 const SSL_ERROR_WANT_WRITE: c_int = 3;
 const SSL_ERROR_ZERO_RETURN: c_int = 6;
@@ -440,6 +445,7 @@ impl Ctx {
             // сертификат просим и у клиента: без него не узнать, кто это
             (l.ctx_verify)(c, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, Some(accept_any));
             (l.ctx_ctrl)(c, SSL_CTRL_SET_MIN_PROTO_VERSION, TLS1_2_VERSION, std::ptr::null_mut());
+            (l.ctx_options)(c, SSL_OP_NO_COMPRESSION | SSL_OP_NO_RENEGOTIATION);
             Ok(ctx)
         }
     }

@@ -241,12 +241,22 @@ pub fn recv_into(ctx: &Ctx, addr: IpAddr, port: u16, want: &Cert, size: i64, to:
     Ok(got)
 }
 
+/// знак, что прячет настоящее имя: управляющий или смена направления текста («фото\u{202e}gpj.desktop»
+/// на экране выглядит как «фотоpotksed.jpg»)
+fn hidden(c: char) -> bool {
+    c.is_control() || ('\u{200b}'..='\u{200f}').contains(&c) || ('\u{202a}'..='\u{202e}').contains(&c) || ('\u{2066}'..='\u{2069}').contains(&c) || c == '\u{feff}'
+}
+
 /// имя для присланного файла: без пути и опасного, свободное в папке (имя (2).ext)
 pub fn free_name(dir: &Path, name: &str) -> PathBuf {
-    let base = name.rsplit(['/', '\\']).next().unwrap_or("").replace('\0', "");
+    let base: String = name.rsplit(['/', '\\']).next().unwrap_or("").chars().filter(|c| !hidden(*c)).collect();
     let base = base.trim().trim_start_matches('.').to_string();
     let base = if base.is_empty() { format!("file-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)) } else { base };
-    let base: String = base.chars().take(200).collect();
+    // NAME_MAX — 255 байт, а не знаков; запас на « (NNNN)» и «.part»
+    let mut base = base;
+    while base.len() > 200 {
+        base.pop();
+    }
     let p = dir.join(&base);
     if !p.exists() && !part(&p).exists() {
         return p;
@@ -283,6 +293,9 @@ mod tests {
         std::fs::write(d.join("a.txt"), "").unwrap();
         assert_eq!(super::free_name(&d, "a.txt"), d.join("a (2).txt"));
         assert!(super::free_name(&d, "").to_string_lossy().contains("file-"));
+        assert_eq!(super::free_name(&d, "photo\u{202e}gpj.desktop"), d.join("photogpj.desktop"));
+        assert_eq!(super::free_name(&d, "a\nb\r.txt"), d.join("ab.txt"));
+        assert!(super::free_name(&d, &"я".repeat(300)).file_name().unwrap().len() <= 200); // i18n-ok
         let _ = std::fs::remove_dir_all(&d);
     }
 }
