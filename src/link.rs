@@ -9,7 +9,7 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -25,12 +25,23 @@ enum Out {
     Close,
 }
 
+/// строка от несопряжённого устройства: ему положены только визитка и сопряжение (пара сотен байт), а
+/// не 4 МБ на каждого из десятков соседей по сети
+pub const MAX_STRANGER: usize = 64 << 10;
+
 pub struct Link {
     tx: Sender<Out>,
     wake: OwnedFd,
+    /// самая длинная строка, что нить связи примет; хаб поднимает её, когда устройство сопряжено
+    max: Arc<AtomicUsize>,
 }
 
 impl Link {
+    /// сопряжено (или нет): длинные пакеты — уведомления, списки плееров — только своим
+    pub fn trust(&self, paired: bool) {
+        self.max.store(if paired { proto::MAX_PACKET } else { MAX_STRANGER }, Ordering::Relaxed);
+    }
+
     pub fn send(&self, p: &Packet) -> bool {
         let ok = self.tx.send(Out::Line(p.line())).is_ok();
         self.poke();
@@ -49,7 +60,7 @@ impl Link {
 }
 
 /// завести нить связи; up — куда она шлёт пакеты и весть о закрытии
-pub fn spawn(tls: Tls, up: impl Fn(Up) + Send + 'static) -> Option<Link> {
+pub fn spawn(tls: Tls, paired: bool, up: impl Fn(Up) + Send + 'static) -> Option<Link> {
     let mut fds = [0; 2];
     // SAFETY: pipe2 в свой массив
     if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
@@ -58,11 +69,13 @@ pub fn spawn(tls: Tls, up: impl Fn(Up) + Send + 'static) -> Option<Link> {
     // SAFETY: оба конца только что созданы и принадлежат нам
     let (rd, wr) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
     let (tx, rx) = mpsc::channel();
-    std::thread::Builder::new().name("link".into()).spawn(move || run(tls, rd, rx, up)).ok()?;
-    Some(Link { tx, wake: wr })
+    let max = Arc::new(AtomicUsize::new(if paired { proto::MAX_PACKET } else { MAX_STRANGER }));
+    let lim = max.clone();
+    std::thread::Builder::new().name("link".into()).spawn(move || run(tls, rd, rx, lim, up)).ok()?;
+    Some(Link { tx, wake: wr, max })
 }
 
-fn run(mut tls: Tls, wake: OwnedFd, rx: Receiver<Out>, up: impl Fn(Up)) {
+fn run(mut tls: Tls, wake: OwnedFd, rx: Receiver<Out>, max: Arc<AtomicUsize>, up: impl Fn(Up)) {
     let mut acc: Vec<u8> = Vec::new();
     let mut skip = false;
     let mut buf = vec![0u8; 64 * 1024];
@@ -112,7 +125,7 @@ fn run(mut tls: Tls, wake: OwnedFd, rx: Receiver<Out>, up: impl Fn(Up)) {
                             } else if !skip {
                                 acc.push(c);
                                 // слишком длинный пакет пропускается до конца строки, связь живёт
-                                if acc.len() > proto::MAX_PACKET {
+                                if acc.len() > max.load(Ordering::Relaxed) {
                                     acc = Vec::new();
                                     skip = true;
                                 }

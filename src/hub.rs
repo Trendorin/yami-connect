@@ -482,7 +482,7 @@ impl Hub {
         };
         let tx = self.tx.clone();
         let lid = id.clone();
-        let Some(link) = link::spawn(tls, move |u| {
+        let Some(link) = link::spawn(tls, self.trusted.contains_key(&id), move |u| {
             let _ = tx.send(Ev::Link(lid.clone(), gen, u));
         }) else {
             return;
@@ -701,6 +701,9 @@ impl Hub {
         let Some(cert) = d.cert.as_ref().map(|c| c.pem()) else { return };
         let t = trust::Trusted { name: d.name.clone(), kind: d.kind.clone(), cert, version: d.peer.version, since: now_s(), addr: d.addr.map(|a| a.to_string()).unwrap_or_default() };
         let name = d.name.clone();
+        if let Some(l) = &d.link {
+            l.trust(true);
+        }
         self.nt.close(n);
         self.trusted.insert(id.to_string(), t);
         trust::save(&self.trusted);
@@ -742,6 +745,9 @@ impl Hub {
             d.pair = Pair::No;
             d.battery = None;
             d.signal = None;
+            if let Some(l) = &d.link {
+                l.trust(false);
+            }
             if let Some(m) = d.mount.take() {
                 crate::plug::unmount(&m);
             }
