@@ -582,3 +582,27 @@ fn clip_watch(tx: std::sync::mpsc::Sender<Ev>) -> Option<crate::media::Watch> {
         .ok()?;
     Some(crate::media::Watch::new(c))
 }
+
+/// Код, что служба не исполняет, — назад ядру: свой бинарь (yami_px::shed_code) и OpenSSL (её открывает
+/// dlopen, это 4–5 МБ, а нужна малая часть: рукопожатие и шифр). Только чтение и исполнение, не данные;
+/// страницы, которые держит и другой процесс, ядро не трогает (MADV_PAGEOUT). Нужное вернётся при вызове
+pub fn shed() {
+    yami_px::shed_code();
+    let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else { return };
+    for l in maps.lines() {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        let lib = f.get(5).and_then(|p| p.rsplit('/').next()).unwrap_or("");
+        if f.len() < 6 || !(lib.starts_with("libcrypto.so") || lib.starts_with("libssl.so")) || f[1].as_bytes().get(1) != Some(&b'-') {
+            continue;
+        }
+        let Some((a, b)) = f[0].split_once('-') else { continue };
+        let (Ok(a), Ok(b)) = (usize::from_str_radix(a, 16), usize::from_str_radix(b, 16)) else { continue };
+        if b > a {
+            // SAFETY: madvise на страницы только для чтения своего же адресного пространства
+            unsafe {
+                libc::madvise(a as *mut libc::c_void, b - a, libc::MADV_PAGEOUT);
+            }
+        }
+    }
+    yami_px::trim_heap();
+}

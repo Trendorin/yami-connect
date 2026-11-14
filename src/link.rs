@@ -148,23 +148,30 @@ pub fn send_file(ctx: &Ctx, listener: TcpListener, want: &Cert, path: &Path, can
     let mut f = File::open(path).map_err(|e| e.to_string())?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let until = Instant::now() + ACCEPT_WAIT;
-    let s = loop {
-        match listener.accept() {
-            Ok((s, _)) => break s,
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                if Instant::now() > until || cancel.load(Ordering::Relaxed) {
-                    return Err("the device did not take the file".into());
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
+    // ждём в poll (отмену проверяем раз в 250 мс); пришёл не тот (чужой с этой сети занял порт
+    // первым) — ждём дальше своего до срока
+    let mut tls = loop {
+        if Instant::now() > until || cancel.load(Ordering::Relaxed) {
+            return Err(if cancel.load(Ordering::Relaxed) { "cancelled".into() } else { "the device did not take the file".into() });
+        }
+        let mut p = libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: один pollfd на стеке
+        if unsafe { libc::poll(&mut p, 1, 250) } <= 0 {
+            continue;
+        }
+        let s = match listener.accept() {
+            Ok((s, a)) if crate::lan::private(&a.ip()) => s,
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
             Err(e) => return Err(e.to_string()),
+        };
+        let left = until.saturating_duration_since(Instant::now()).max(Duration::from_secs(2)).min(Duration::from_secs(10));
+        let Ok(t) = Tls::handshake(ctx, s, true, left) else { continue };
+        if t.peer().map(|c| c.der()) == Some(want.der()) {
+            break t;
         }
     };
     drop(listener);
-    let mut tls = Tls::handshake(ctx, s, true, Duration::from_secs(10))?;
-    if tls.peer().map(|c| c.der()) != Some(want.der()) {
-        return Err("another certificate came for the file".into());
-    }
     let mut buf = vec![0u8; 256 * 1024];
     let mut sent = 0u64;
     let mut last = Instant::now();
@@ -189,6 +196,10 @@ pub fn send_file(ctx: &Ctx, listener: TcpListener, want: &Cert, path: &Path, can
 
 /// забрать данные пакета: подключиться к addr:port клиентом TLS, проверить сертификат, писать в to
 pub fn recv_into(ctx: &Ctx, addr: IpAddr, port: u16, want: &Cert, size: i64, to: &mut dyn Write, cancel: &AtomicBool, step: &dyn Fn(Progress)) -> Result<u64, String> {
+    // данные берутся только с портов передачи протокола: пакет не уведёт нас стучаться куда угодно
+    if !(proto::PAYLOAD_MIN..=proto::PAYLOAD_MAX).contains(&port) {
+        return Err(format!("port {port} is not a transfer port"));
+    }
     let s = TcpStream::connect_timeout(&SocketAddr::new(addr, port), Duration::from_secs(10)).map_err(|e| e.to_string())?;
     let mut tls = Tls::handshake(ctx, s, false, Duration::from_secs(10))?;
     if tls.peer().map(|c| c.der()) != Some(want.der()) {

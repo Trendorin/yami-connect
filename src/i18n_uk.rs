@@ -14,6 +14,7 @@ const UK: &[(&str, &str)] = &[
     ("nearby, not paired", "поруч, не спарено"),
     ("no devices: open KDE Connect on the phone on the same network", "жодного пристрою: відкрий KDE Connect на телефоні в тій самій мережі"),
     ("no free port in 1739–1764", "немає вільного порту 1739–1764"),
+    ("not enough space on the disk", "на диску бракує місця"),
     ("no such device", "немає такого пристрою"),
     ("nobody asked to pair", "ніхто не просив спарювання"),
     ("nobody: open KDE Connect on the phone on this network", "нікого: відкрий KDE Connect на телефоні в цій мережі"),

@@ -14,6 +14,7 @@ const ES: &[(&str, &str)] = &[
     ("nearby, not paired", "cerca, no emparejado"),
     ("no devices: open KDE Connect on the phone on the same network", "ningún dispositivo: abre KDE Connect en el teléfono en la misma red"),
     ("no free port in 1739–1764", "no hay puerto libre en 1739–1764"),
+    ("not enough space on the disk", "no hay espacio suficiente en el disco"),
     ("no such device", "no existe ese dispositivo"),
     ("nobody asked to pair", "nadie pidió emparejar"),
     ("nobody: open KDE Connect on the phone on this network", "nadie: abre KDE Connect en el teléfono en esta red"),

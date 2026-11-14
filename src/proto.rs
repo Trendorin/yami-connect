@@ -139,9 +139,23 @@ pub fn valid_id(id: &str) -> bool {
     (32..=38).contains(&id.len()) && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
 }
 
-/// имя устройства, как его чистят оба приложения: без кавычек и знаков препинания, до 32 знаков
+/// имя устройства, как его чистят оба приложения: без кавычек и знаков препинания, до 32 знаков; и без
+/// управляющих знаков и смены направления текста — имя печатает `yami-connect status` в терминал
 pub fn clean_name(s: &str) -> String {
-    s.chars().filter(|c| !"\"',;:.!?()[]<>".contains(*c)).take(32).collect::<String>().trim().to_string()
+    s.chars()
+        .filter(|c| !"\"',;:.!?()[]<>".contains(*c) && !c.is_control() && !('\u{200b}'..='\u{200f}').contains(c) && !('\u{202a}'..='\u{202e}').contains(c) && !('\u{2066}'..='\u{2069}').contains(c))
+        .take(32)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// тип устройства из визитки: только известные (он идёт в значок и в devices.json)
+pub fn clean_kind(s: &str) -> String {
+    match s {
+        "desktop" | "laptop" | "phone" | "tablet" | "tv" => s.into(),
+        _ => "phone".into(),
+    }
 }
 
 pub struct Me<'a> {
@@ -189,7 +203,7 @@ impl Peer {
         Some(Peer {
             id: p.str("deviceId").into(),
             name: clean_name(p.str("deviceName")),
-            kind: p.str("deviceType").into(),
+            kind: clean_kind(p.str("deviceType")),
             version: p.int("protocolVersion").unwrap_or(0),
             incoming: p.strings("incomingCapabilities"),
         })

@@ -160,17 +160,19 @@ fn status(raw: bool) -> i32 {
         println!("{s}");
         return 0;
     }
-    println!("{} · id {} · TCP {}", s["name"].as_str().unwrap_or(""), s["id"].as_str().unwrap_or(""), s["port"]);
+    // всё, что пришло с телефона, — без управляющих знаков: это печать в терминал
+    let q = |v: &Value| v.as_str().unwrap_or("").chars().filter(|c| !c.is_control()).collect::<String>();
+    println!("{} · id {} · TCP {}", q(&s["name"]), q(&s["id"]), s["port"]);
     let devs = s["devices"].as_array().cloned().unwrap_or_default();
     if devs.is_empty() {
         println!("  {}", tr("никого: открой KDE Connect на телефоне в этой же сети"));
     }
     for d in devs {
-        let code = d["code"].as_str().unwrap_or("");
+        let code = q(&d["code"]);
         let state = if d["pairing"] == "incoming" {
-            tf!("просит сопряжения, код {}", "asks to pair, code {}", "pede pareamento, código {}", code)
+            tf!("просит сопряжения, код {}", "asks to pair, code {}", "pede pareamento, código {}", &code)
         } else if d["pairing"] == "asked" {
-            tf!("ждём ответа, код {}", "waiting for an answer, code {}", "aguardando resposta, código {}", code)
+            tf!("ждём ответа, код {}", "waiting for an answer, code {}", "aguardando resposta, código {}", &code)
         } else if d["paired"] == true && d["online"] == true {
             tr("на связи").to_string()
         } else if d["paired"] == true {
@@ -178,13 +180,13 @@ fn status(raw: bool) -> i32 {
         } else {
             tr("рядом, не сопряжён").to_string()
         };
-        let mut line = format!("  {} ({}) · {state}", d["name"].as_str().unwrap_or("?"), d["type"].as_str().unwrap_or(""));
+        let mut line = format!("  {} ({}) · {state}", q(&d["name"]), q(&d["type"]));
         if let Some(b) = d["battery"].as_object() {
             line += &format!(" · {}%{}", b["charge"], if b["charging"] == true { "+" } else { "" });
         }
         if let Some(m) = d["media"].as_object() {
             if !m["title"].as_str().unwrap_or("").is_empty() {
-                line += &format!(" · ♪ {} — {}", m["artist"].as_str().unwrap_or(""), m["title"].as_str().unwrap_or(""));
+                line += &format!(" · ♪ {} — {}", q(&m["artist"]), q(&m["title"]));
             }
         }
         println!("{line}");
@@ -193,7 +195,7 @@ fn status(raw: bool) -> i32 {
         println!("\n  {}\n  {f}", tr("файрвол закрывает порты 1714–1764: телефон не достучится. Открой их:"));
     }
     for x in s["transfers"].as_array().cloned().unwrap_or_default() {
-        println!("  {} {} {}/{} {}", if x["incoming"] == true { "↓" } else { "↑" }, x["name"].as_str().unwrap_or(""), x["done"], x["total"], x["state"].as_str().unwrap_or(""));
+        println!("  {} {} {}/{} {}", if x["incoming"] == true { "↓" } else { "↑" }, q(&x["name"]), x["done"], x["total"], q(&x["state"]));
     }
     0
 }

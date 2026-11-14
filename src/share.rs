@@ -59,6 +59,11 @@ impl Hub {
             x.mtime = p.int("lastModified");
         }
         let mtime = p.int("lastModified");
+        // места не хватит — не начинать (и оставить диску запас): иначе полный диск и обрывок .part
+        if size > 0 && free_space(&dir).is_some_and(|f| f < size as u64 + (256 << 20)) {
+            let _ = self.tx.send(Ev::Xfer(xid, Progress::Failed(tr("на диске не хватает места").into())));
+            return;
+        }
         // пустой файл без данных — сразу готов
         let Some(port) = p.port.filter(|_| size != 0) else {
             let r = std::fs::write(&path, b"").map(|_| path.clone()).map_err(|e| e.to_string());
@@ -156,5 +161,15 @@ impl Hub {
             None => json!({"text": text}),
         };
         d.send(&Packet::new("kdeconnect.share.request", body)).then_some(()).ok_or_else(|| tr("устройство этого не умеет").into())
+    }
+}
+
+/// свободно на диске папки, байт (None — не узнать)
+fn free_space(dir: &std::path::Path) -> Option<u64> {
+    let c = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).ok()?;
+    // SAFETY: statvfs в свою структуру на стеке
+    unsafe {
+        let mut v: libc::statvfs = std::mem::zeroed();
+        (libc::statvfs(c.as_ptr(), &mut v) == 0).then(|| v.f_bavail as u64 * v.f_frsize as u64)
     }
 }

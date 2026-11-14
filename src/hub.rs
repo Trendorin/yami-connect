@@ -178,6 +178,10 @@ pub struct Hub {
     pub next_id: u64,
     pub dirty: bool,
     tried: HashMap<String, Instant>,
+    /// адреса, чей запрос сопряжения отклонён или истёк: минуту новых не показываем
+    pair_quiet: HashMap<IpAddr, Instant>,
+    /// когда вернуть ядру холодный код (plug::shed)
+    shed_at: Option<Instant>,
     net_changed: Option<Instant>,
     next_announce: Instant,
     announces: u32,
@@ -199,6 +203,7 @@ pub struct Hub {
 }
 
 const PAIR_TIMEOUT: Duration = Duration::from_secs(30);
+const PAIR_QUIET: Duration = Duration::from_secs(60);
 const FW_CHECK: Duration = Duration::from_secs(30);
 
 pub fn now_s() -> i64 {
@@ -268,6 +273,8 @@ pub fn run() -> i32 {
         next_id: 1,
         dirty: true,
         tried: HashMap::new(),
+        pair_quiet: HashMap::new(),
+        shed_at: Some(Instant::now() + Duration::from_secs(30)),
         net_changed: None,
         next_announce: Instant::now(),
         announces: 0,
@@ -290,6 +297,14 @@ pub fn run() -> i32 {
 impl Hub {
     fn main(&mut self, rx: Receiver<Ev>) {
         while !self.quit {
+            // старт позади (ключи, сеть, первые визитки) или передачи кончились — холодный код из памяти
+            if self.shed_at.is_some_and(|t| Instant::now() >= t) {
+                self.shed_at = None;
+                crate::plug::shed();
+            }
+            if self.shed_at.is_none() && !self.xfers.is_empty() && self.xfers.iter().all(|x| x.ended.is_some()) {
+                self.shed_at = Some(Instant::now() + Duration::from_secs(20));
+            }
             let wait = self.next_wake();
             match rx.recv_timeout(wait) {
                 Ok(ev) => self.on(ev),
@@ -308,6 +323,9 @@ impl Hub {
     fn next_wake(&self) -> Duration {
         let now = Instant::now();
         let mut at = self.next_announce;
+        if let Some(t) = self.shed_at {
+            at = at.min(t);
+        }
         if let Some(t) = self.net_changed {
             at = at.min(t + Duration::from_millis(1500));
         }
@@ -585,6 +603,18 @@ impl Hub {
                 Pair::Asked(..) => self.pair_done(id),
                 Pair::Incoming(..) => {}
                 Pair::No => {
+                    // чужой просит сопряжения: не больше двух вопросов на экране сразу, и тот, кому
+                    // отказали (или кто не дождался), минуту молчит — сменой id окно не завалить
+                    if !paired {
+                        let busy = self.devs.values().filter(|x| matches!(x.pair, Pair::Incoming(..))).count();
+                        let quiet = self.devs.get(id).and_then(|x| x.addr).and_then(|a| self.pair_quiet.get(&a)).is_some_and(|t| t.elapsed() < PAIR_QUIET);
+                        if busy >= 2 || quiet {
+                            if let Some(d) = self.devs.get(id) {
+                                d.send(&Packet::new(proto::PAIR, json!({"pair": false})));
+                            }
+                            return;
+                        }
+                    }
                     // сопряжённое устройство просит снова (на телефоне сопряжение сбросили) — начинаем заново
                     let Some(ts) = p.int("timestamp") else { return };
                     if paired {
@@ -681,6 +711,11 @@ impl Hub {
 
     fn pair_failed(&mut self, id: &str, why: &str) {
         let Some(d) = self.devs.get_mut(id) else { return };
+        if let (Pair::Incoming(..), Some(a)) = (d.pair, d.addr) {
+            let now = Instant::now();
+            self.pair_quiet.retain(|_, t| now.duration_since(*t) < PAIR_QUIET);
+            self.pair_quiet.insert(a, now);
+        }
         d.pair = Pair::No;
         let n = std::mem::take(&mut d.pair_note);
         let name = d.name.clone();

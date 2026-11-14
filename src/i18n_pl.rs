@@ -14,6 +14,7 @@ const PL: &[(&str, &str)] = &[
     ("nearby, not paired", "w pobliżu, niesparowany"),
     ("no devices: open KDE Connect on the phone on the same network", "brak urządzeń: otwórz KDE Connect na telefonie w tej samej sieci"),
     ("no free port in 1739–1764", "brak wolnego portu w 1739–1764"),
+    ("not enough space on the disk", "za mało miejsca na dysku"),
     ("no such device", "nie ma takiego urządzenia"),
     ("nobody asked to pair", "nikt nie prosił o parowanie"),
     ("nobody: open KDE Connect on the phone on this network", "nikogo: otwórz KDE Connect na telefonie w tej sieci"),

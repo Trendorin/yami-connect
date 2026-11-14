@@ -115,5 +115,6 @@ const PAIRS: &[(&str, &str)] = &[
     ("нечего отправлять: это не файлы", "nothing to send: these are not files"),
     ("устройство не принимает файлы", "the device does not take files"),
     ("нет свободного порта 1739–1764", "no free port in 1739–1764"),
+    ("на диске не хватает места", "not enough space on the disk"),
     ("пустой текст", "empty text"),
 ];

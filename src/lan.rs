@@ -11,8 +11,33 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::AsRawFd;
 use crate::hub::Ev;
 use std::sync::mpsc::Sender;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// рукопожатий в полёте, входящих и исходящих порознь: кто открывает соединения и молчит (или сыплет
+/// визитками с выдуманными id), займёт не больше SLOTS нитей, а связь с настоящим телефоном не встанет
+const SLOTS: usize = 16;
+static INCOMING: AtomicUsize = AtomicUsize::new(0);
+static OUTGOING: AtomicUsize = AtomicUsize::new(0);
+
+struct Slot(&'static AtomicUsize);
+
+impl Slot {
+    fn take(n: &'static AtomicUsize) -> Option<Slot> {
+        if n.fetch_add(1, Ordering::SeqCst) >= SLOTS {
+            n.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(Slot(n))
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 /// готовое соединение с проверенной визиткой
 pub struct Conn {
@@ -174,6 +199,10 @@ impl Lan {
         let mut to: Vec<IpAddr> = broadcasts().into_iter().map(IpAddr::V4).collect();
         to.push(IpAddr::V4(Ipv4Addr::BROADCAST));
         to.extend(extra.iter().filter(|a| a.is_ipv4()).copied());
+        // проверка двух служб на одной машине: только loopback, в настоящую сеть — ничего
+        if loopback_test() {
+            to.retain(|a| a.is_loopback());
+        }
         for a in to {
             let _ = self.udp.send_to(&line, SocketAddr::new(a, proto::UDP_PORT));
         }
@@ -182,7 +211,9 @@ impl Lan {
     /// подключиться к услышанному устройству (в своей нити: TCP, своя визитка, TLS-сервер, обмен)
     pub fn connect(&self, addr: IpAddr, port: u16, target: String, version: i64, tx: Sender<Ev>) {
         let (ctx, ident) = (self.ctx.clone(), self.ident.clone());
+        let Some(slot) = Slot::take(&OUTGOING) else { return };
         let _ = std::thread::Builder::new().name("connect".into()).spawn(move || {
+            let _slot = slot;
             let Ok(id) = ident.lock().map(|i| i.clone()) else { return };
             match outgoing(&ctx, &id, addr, port, &target, version) {
                 Ok(c) => {
@@ -194,16 +225,21 @@ impl Lan {
     }
 }
 
+/// YAMI_CONNECT_LOOPBACK=1: две службы на одной машине говорят только через 127.0.0.1 (проверка)
+fn loopback_test() -> bool {
+    std::env::var_os("YAMI_CONNECT_LOOPBACK").is_some()
+}
+
 fn udp_loop(udp: UdpSocket, ident: Arc<Mutex<Ident>>, tx: Sender<Ev>) {
     let mut buf = vec![0u8; 64 * 1024];
-    let test = std::env::var_os("YAMI_CONNECT_LOOPBACK").is_some();
+    let test = loopback_test();
     loop {
         let Ok((n, from)) = udp.recv_from(&mut buf) else {
             std::thread::sleep(Duration::from_millis(500));
             continue;
         };
         let addr = plain(from.ip());
-        if (addr.is_loopback() && !test) || !private(&addr) {
+        if addr.is_loopback() != test || !private(&addr) {
             continue;
         }
         let Some(p) = Packet::parse(&buf[..n]) else { continue };
@@ -233,8 +269,10 @@ fn tcp_loop(listener: TcpListener, ctx: Arc<Ctx>, ident: Arc<Mutex<Ident>>, tx: 
             continue;
         }
         last.insert(addr, now);
+        let Some(slot) = Slot::take(&INCOMING) else { continue };
         let (ctx, ident, tx) = (ctx.clone(), ident.clone(), tx.clone());
         let _ = std::thread::Builder::new().name("accept".into()).spawn(move || {
+            let _slot = slot;
             let Ok(id) = ident.lock().map(|i| i.clone()) else { return };
             match incoming(&ctx, &id, s, addr) {
                 Ok(c) => {
@@ -259,13 +297,19 @@ fn outgoing(ctx: &Ctx, me: &Ident, addr: IpAddr, port: u16, target: &str, versio
 /// он постучался к нам: читаем его первую строку, затем мы клиент TLS
 fn incoming(ctx: &Ctx, me: &Ident, s: TcpStream, addr: IpAddr) -> Result<Conn, String> {
     keepalive(&s);
-    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
     let mut line = Vec::new();
     {
-        // строка до \n не длиннее 8 КБ; BufReader не должен съесть начало TLS — читаем по байту
+        // строка до \n не длиннее 8 КБ и за 5 секунд целиком (по байту в 4 с её не растянуть на часы);
+        // BufReader не должен съесть начало TLS — читаем по байту
+        let until = Instant::now() + Duration::from_secs(5);
         let mut r = BufReader::with_capacity(1, &s);
         loop {
-            let buf = r.fill_buf().map_err(|e| e.to_string())?;
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err("hello timed out".into());
+            }
+            let _ = s.set_read_timeout(Some(left));
+            let buf = r.fill_buf().map_err(|e| if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) { "hello timed out".into() } else { e.to_string() })?;
             let Some(&b) = buf.first() else { return Err("closed before hello".into()) };
             r.consume(1);
             if b == b'\n' {
