@@ -191,12 +191,15 @@ pub struct Hub {
     pub clip_watch: Option<crate::media::Watch>,
     pub last_battery: Option<(i64, bool)>,
     battery_at: Instant,
-    /// файрвол закрыл порты: команда, что откроет (показывает шелл)
+    /// файрвол закрыл порты: команда, что откроет (показывает шелл); пока она есть — перепроверка
+    /// раз в FW_CHECK (порты открыли — подсказка уходит сама)
     pub firewall: Option<String>,
+    fw_at: Instant,
     pub quit: bool,
 }
 
 const PAIR_TIMEOUT: Duration = Duration::from_secs(30);
+const FW_CHECK: Duration = Duration::from_secs(30);
 
 pub fn now_s() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
@@ -276,6 +279,7 @@ pub fn run() -> i32 {
         last_battery: None,
         battery_at: Instant::now(),
         firewall: crate::plug::firewall_hint(),
+        fw_at: Instant::now(),
         quit: false,
     };
     h.main(rx);
@@ -317,6 +321,9 @@ impl Hub {
                 at = at.min(e + Duration::from_secs(12));
             }
         }
+        if self.firewall.is_some() {
+            at = at.min(self.fw_at + FW_CHECK);
+        }
         if self.devs.values().any(|d| d.online() && self.paired(&d.id)) && self.cfg.send_battery {
             at = at.min(self.battery_at + Duration::from_secs(120));
         }
@@ -353,6 +360,16 @@ impl Hub {
         self.xfers.retain(|x| x.ended.is_none_or(|e| now < e + Duration::from_secs(12)));
         if self.xfers.len() != before {
             self.dirty = true;
+        }
+        if self.firewall.is_some() && now >= self.fw_at + FW_CHECK {
+            self.fw_at = now;
+            let f = crate::plug::firewall_hint();
+            if f.is_none() {
+                // порты открыли: подсказку прочь и визитку в сеть сразу — телефон услышит
+                self.firewall = None;
+                self.next_announce = now;
+                self.dirty = true;
+            }
         }
         if self.cfg.send_battery && now >= self.battery_at + Duration::from_secs(120) {
             self.battery_at = now;
