@@ -18,6 +18,8 @@ pub struct Notifier {
     conn: Option<Connection>,
     /// умеет ли сервер ответ прямо из уведомления
     pub reply: bool,
+    /// сервер читает текст как разметку: текст с телефона экранируем, иначе «<a href>» в нём станет ссылкой
+    markup: bool,
 }
 
 pub struct Note<'a> {
@@ -42,6 +44,11 @@ impl Default for Note<'_> {
     }
 }
 
+/// текст как текст для сервера с разметкой (спецификация: & < > — сущностями)
+fn escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
 fn proxy(c: &Connection) -> Option<Proxy<'_>> {
     Proxy::new(c, "org.freedesktop.Notifications", "/org/freedesktop/Notifications", "org.freedesktop.Notifications").ok()
 }
@@ -49,8 +56,9 @@ fn proxy(c: &Connection) -> Option<Proxy<'_>> {
 impl Notifier {
     /// соединение и нить, что слушает ответы; нет шины — уведомлений просто не будет
     pub fn start(tx: Sender<crate::hub::Ev>) -> Notifier {
-        let Ok(conn) = Connection::session() else { return Notifier { conn: None, reply: false } };
-        let reply = proxy(&conn).and_then(|p| p.call_method("GetCapabilities", &()).ok()).and_then(|r| r.body().deserialize::<Vec<String>>().ok()).is_some_and(|c| c.iter().any(|x| x == "inline-reply"));
+        let Ok(conn) = Connection::session() else { return Notifier { conn: None, reply: false, markup: false } };
+        let caps = proxy(&conn).and_then(|p| p.call_method("GetCapabilities", &()).ok()).and_then(|r| r.body().deserialize::<Vec<String>>().ok()).unwrap_or_default();
+        let (reply, markup) = (caps.iter().any(|x| x == "inline-reply"), caps.iter().any(|x| x == "body-markup"));
         let c2 = conn.clone();
         let _ = std::thread::Builder::new().name("notify".into()).spawn(move || {
             let Some(p) = proxy(&c2) else { return };
@@ -70,7 +78,7 @@ impl Notifier {
                 }
             }
         });
-        Notifier { conn: Some(conn), reply }
+        Notifier { conn: Some(conn), reply, markup }
     }
 
     /// показать (или заменить replaces); id уведомления, 0 — не вышло
@@ -94,7 +102,8 @@ impl Notifier {
             }
         }
         let expire = if n.urgency >= 2 { 0i32 } else { -1 };
-        p.call_method("Notify", &(n.app, n.replaces, n.icon, n.summary, n.body, actions, hints, expire)).ok().and_then(|r| r.body().deserialize::<u32>().ok()).unwrap_or(0)
+        let body = if self.markup { escape(n.body) } else { n.body.to_string() };
+        p.call_method("Notify", &(n.app, n.replaces, n.icon, n.summary, body.as_str(), actions, hints, expire)).ok().and_then(|r| r.body().deserialize::<u32>().ok()).unwrap_or(0)
     }
 
     pub fn close(&self, id: u32) {
@@ -104,5 +113,13 @@ impl Notifier {
         if let Some(p) = self.conn.as_ref().and_then(proxy) {
             let _ = p.call_method("CloseNotification", &(id,));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn body_is_text() {
+        assert_eq!(super::escape("<a href=\"https://x\">win</a> & more"), "&lt;a href=\"https://x\"&gt;win&lt;/a&gt; &amp; more");
     }
 }
