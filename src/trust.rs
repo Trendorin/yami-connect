@@ -23,12 +23,19 @@ fn ensure_dir() -> std::io::Result<PathBuf> {
 
 /// записать файл только для себя: временный рядом (0600), затем переименование
 fn write_private(p: &Path, text: &str) -> std::io::Result<()> {
-    let tmp = p.with_extension("tmp~");
+    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let tmp = p.with_file_name(format!(".{name}.tmp~{}", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
-    f.write_all(text.as_bytes())?;
-    f.sync_all()?;
-    std::fs::rename(&tmp, p)
+    let r = (|| {
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, p)
+    })();
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r
 }
 
 pub struct Me {
@@ -42,8 +49,10 @@ pub struct Me {
 pub fn me() -> Result<Me, String> {
     let d = ensure_dir().map_err(|e| e.to_string())?;
     let (kp, cp) = (d.join("key.pem"), d.join("cert.pem"));
-    if let (Ok(k), Ok(c)) = (std::fs::read_to_string(&kp), std::fs::read_to_string(&cp)) {
-        if let (Some(key), Some(cert)) = (Key::from_pem(&k), Cert::from_pem(&c)) {
+    if let (Ok(mut k), Ok(c)) = (std::fs::read_to_string(&kp), std::fs::read_to_string(&cp)) {
+        let parsed = (Key::from_pem(&k), Cert::from_pem(&c));
+        yami_px::ui::wipe(&mut k);
+        if let (Some(key), Some(cert)) = parsed {
             let id = cert.cn();
             if crate::proto::valid_id(&id) {
                 return Ok(Me { id, key, cert });
@@ -52,7 +61,10 @@ pub fn me() -> Result<Me, String> {
     }
     let id = crate::ssl::hex(&crate::ssl::random(16));
     let (key, cert) = crate::ssl::generate(&id)?;
-    write_private(&kp, &key.pem()).map_err(|e| e.to_string())?;
+    let mut kpem = key.pem();
+    let kr = write_private(&kp, &kpem);
+    yami_px::ui::wipe(&mut kpem);
+    kr.map_err(|e| e.to_string())?;
     write_private(&cp, &cert.pem()).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_file(d.join("devices.json"));
     Ok(Me { id, key, cert })
@@ -92,5 +104,6 @@ pub fn save(d: &Devices) {
 
 /// тот же ли это сертификат, что запомнен при сопряжении
 pub fn same_cert(t: &Trusted, c: &Cert) -> bool {
-    Cert::from_pem(&t.cert).is_some_and(|x| x.der() == c.der())
+    let der = c.der();
+    !der.is_empty() && Cert::from_pem(&t.cert).is_some_and(|x| x.der() == der)
 }

@@ -158,6 +158,10 @@ pub fn payload_listener() -> Option<TcpListener> {
 
 /// отдать файл: дождаться подключения на listener, TLS-сервер, проверка сертификата, данные
 pub fn send_file(ctx: &Ctx, listener: TcpListener, want: &Cert, path: &Path, cancel: &AtomicBool, step: &dyn Fn(Progress)) -> Result<(), String> {
+    let want_der = want.der();
+    if want_der.is_empty() {
+        return Err("missing peer certificate".into());
+    }
     let mut f = File::open(path).map_err(|e| e.to_string())?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let until = Instant::now() + ACCEPT_WAIT;
@@ -180,7 +184,7 @@ pub fn send_file(ctx: &Ctx, listener: TcpListener, want: &Cert, path: &Path, can
         };
         let left = until.saturating_duration_since(Instant::now()).max(Duration::from_secs(2)).min(Duration::from_secs(10));
         let Ok(t) = Tls::handshake(ctx, s, true, left) else { continue };
-        if t.peer().map(|c| c.der()) == Some(want.der()) {
+        if t.peer().map(|c| c.der()) == Some(want_der.clone()) {
             break t;
         }
     };
@@ -213,9 +217,13 @@ pub fn recv_into(ctx: &Ctx, addr: IpAddr, port: u16, want: &Cert, size: i64, to:
     if !(proto::PAYLOAD_MIN..=proto::PAYLOAD_MAX).contains(&port) {
         return Err(format!("port {port} is not a transfer port"));
     }
+    let want_der = want.der();
+    if want_der.is_empty() {
+        return Err("missing peer certificate".into());
+    }
     let s = TcpStream::connect_timeout(&SocketAddr::new(addr, port), Duration::from_secs(10)).map_err(|e| e.to_string())?;
     let mut tls = Tls::handshake(ctx, s, false, Duration::from_secs(10))?;
-    if tls.peer().map(|c| c.der()) != Some(want.der()) {
+    if tls.peer().map(|c| c.der()) != Some(want_der) {
         return Err("another certificate sent the file".into());
     }
     let mut buf = vec![0u8; 256 * 1024];
@@ -238,9 +246,21 @@ pub fn recv_into(ctx: &Ctx, addr: IpAddr, port: u16, want: &Cert, size: i64, to:
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-                // SAFETY: один pollfd; 30 с без данных — передача умерла
-                if unsafe { libc::poll(&mut p, 1, 30_000) } <= 0 {
+                let until = Instant::now() + Duration::from_secs(30);
+                loop {
+                    let left = until.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Err("the transfer stalled".into());
+                    }
+                    let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+                    // SAFETY: один pollfd; 30 с без данных — передача умерла
+                    let r = unsafe { libc::poll(&mut p, 1, left.as_millis().min(30_000) as libc::c_int) };
+                    if r > 0 {
+                        break;
+                    }
+                    if r < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
                     return Err("the transfer stalled".into());
                 }
             }

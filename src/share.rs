@@ -7,8 +7,73 @@ use crate::notify::Note;
 use crate::proto::Packet;
 use crate::{tf, tr};
 use serde_json::json;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
+
+/// не больше восьми одновременных входящих передач
+const MAX_INCOMING: usize = 8;
+const MIN_FREE: u64 = 256 << 20;
+
+/// при неизвестном размере файла проверяет свободное место на диске каждые 8 МБ
+struct SpaceGuard<'a, W> {
+    inner: W,
+    dir: &'a Path,
+    check: bool,
+    since: u64,
+}
+
+impl<W: Write> Write for SpaceGuard<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.check {
+            self.since += buf.len() as u64;
+            if self.since >= 8 << 20 {
+                self.since = 0;
+                if free_space(self.dir).is_some_and(|f| f < MIN_FREE) {
+                    return Err(std::io::Error::new(std::io::ErrorKind::StorageFull, tr("на диске не хватает места")));
+                }
+            }
+        }
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// создать пустой файл без перезаписи существующего
+fn create_empty(dir: &Path, name: &str) -> Result<PathBuf, String> {
+    for _ in 0..32 {
+        let p = link::free_name(dir, name);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
+            Ok(_) => return Ok(p),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err("could not pick a free file name".into())
+}
+
+/// перенести готовый .part в итоговое имя, не затирая файл, появившийся во время закачки
+fn publish_part(part: &Path, dir: &Path, base: &str) -> Result<PathBuf, String> {
+    for _ in 0..32 {
+        let fin = link::free_name(dir, base);
+        match std::fs::hard_link(part, &fin) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(part);
+                return Ok(fin);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => {
+                // ФС без hard_link (например, exFAT/FAT32): обычный rename
+                std::fs::rename(part, &fin).map_err(|e| e.to_string())?;
+                return Ok(fin);
+            }
+        }
+    }
+    Err("could not pick a free file name".into())
+}
 
 impl Hub {
     pub fn on_share(&mut self, id: &str, p: Packet) {
@@ -26,7 +91,7 @@ impl Hub {
             }
             let short: String = text.chars().take(240).collect();
             let n = self.nt.show(&Note { summary: &tf!("{}: текст в буфере обмена", "{}: text copied to the clipboard", "{}: texto copiado", from), body: &short, actions, ..Note::default() });
-            self.shown.insert(n, Shown::Text(link.unwrap_or(text)));
+            self.track_shown(n, Shown::Text(link.unwrap_or(text)));
             return;
         }
         if p.has("url") {
@@ -38,11 +103,14 @@ impl Hub {
                 actions: vec![("open".into(), tr("открыть ссылку").into()), ("copy".into(), tr("скопировать").into())],
                 ..Note::default()
             });
-            self.shown.insert(n, Shown::Text(url));
+            self.track_shown(n, Shown::Text(url));
         }
     }
 
     fn receive_file(&mut self, id: &str, p: Packet) {
+        if self.xfers.iter().filter(|x| x.incoming && x.state == "run").count() >= MAX_INCOMING {
+            return;
+        }
         let Some(d) = self.devs.get(id) else { return };
         let (Some(addr), Some(cert)) = (d.addr, d.cert.clone()) else { return };
         let dir = self.cfg.downloads();
@@ -60,13 +128,13 @@ impl Hub {
         }
         let mtime = p.int("lastModified");
         // места не хватит — не начинать (и оставить диску запас): иначе полный диск и обрывок .part
-        if size > 0 && free_space(&dir).is_some_and(|f| f < size as u64 + (256 << 20)) {
+        if free_space(&dir).is_some_and(|f| f < (size.max(0) as u64).saturating_add(MIN_FREE)) {
             let _ = self.tx.send(Ev::Xfer(xid, Progress::Failed(tr("на диске не хватает места").into())));
             return;
         }
         // пустой файл без данных — сразу готов
         let Some(port) = p.port.filter(|_| size != 0) else {
-            let r = std::fs::write(&path, b"").map(|_| path.clone()).map_err(|e| e.to_string());
+            let r = create_empty(&dir, &name);
             let _ = self.tx.send(Ev::Xfer(xid, r.map(Progress::Done).unwrap_or_else(Progress::Failed)));
             return;
         };
@@ -78,16 +146,16 @@ impl Hub {
                 let step = |pr: Progress| {
                     let _ = tx.send(Ev::Xfer(xid, pr));
                 };
-                link::recv_into(&ctx, addr, port, &cert, size, &mut f, &cancel, &step)?;
+                {
+                    let mut guard = SpaceGuard { inner: &mut f, dir: &dir, check: size < 0, since: 0 };
+                    link::recv_into(&ctx, addr, port, &cert, size, &mut guard, &cancel, &step)?;
+                }
                 f.sync_all().map_err(|e| e.to_string())?;
                 if let Some(ms) = mtime.filter(|m| *m > 0) {
                     let _ = f.set_modified(SystemTime::UNIX_EPOCH + Duration::from_millis(ms as u64));
                 }
                 drop(f);
-                // имя могли занять, пока качалось
-                let fin = if path.exists() { link::free_name(path.parent().unwrap_or(&path), &path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()) } else { path.clone() };
-                std::fs::rename(&part, &fin).map_err(|e| e.to_string())?;
-                Ok::<PathBuf, String>(fin)
+                publish_part(&part, &dir, &shown)
             })();
             if r.is_err() {
                 let _ = std::fs::remove_file(&part);

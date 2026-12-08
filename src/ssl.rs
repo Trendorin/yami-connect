@@ -162,9 +162,25 @@ fn last_error(l: &Lib) -> String {
 
 pub fn random(n: usize) -> Vec<u8> {
     let mut v = vec![0u8; n];
+    if n == 0 {
+        return v;
+    }
     if let Some(l) = lib() {
-        // SAFETY: буфер длины n
-        unsafe { (l.rand)(v.as_mut_ptr(), n as c_int) };
+        // SAFETY: буфер длины n; только успех (1) считается заполненным
+        if unsafe { (l.rand)(v.as_mut_ptr(), n as c_int) } == 1 {
+            return v;
+        }
+    }
+    // запасной путь — ядро напрямую (никогда не отдаём нули вместо случайных байт)
+    let mut off = 0;
+    while off < n {
+        // SAFETY: getrandom пишет в остаток своего буфера
+        let r = unsafe { libc::getrandom(v[off..].as_mut_ptr().cast(), n - off, 0) };
+        if r > 0 {
+            off += r as usize;
+        } else if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            break;
+        }
     }
     v
 }
@@ -199,9 +215,11 @@ unsafe impl Sync for Key {}
 
 impl Drop for Key {
     fn drop(&mut self) {
-        if let Some(l) = lib() {
-            // SAFETY: свой указатель, освобождается один раз
-            unsafe { (l.pkey_free)(self.0) };
+        if !self.0.is_null() {
+            if let Some(l) = lib() {
+                // SAFETY: свой указатель, освобождается один раз
+                unsafe { (l.pkey_free)(self.0) };
+            }
         }
     }
 }
@@ -209,6 +227,9 @@ impl Drop for Key {
 impl Key {
     pub fn pem(&self) -> String {
         let Some(l) = lib() else { return String::new() };
+        if self.0.is_null() {
+            return String::new();
+        }
         // SAFETY: BIO в памяти, ключ свой, без шифрования
         unsafe {
             let b = (l.bio_new)((l.bio_s_mem)());
@@ -245,9 +266,11 @@ unsafe impl Sync for Cert {}
 
 impl Drop for Cert {
     fn drop(&mut self) {
-        if let Some(l) = lib() {
-            // SAFETY: свой указатель
-            unsafe { (l.x509_free)(self.0) };
+        if !self.0.is_null() {
+            if let Some(l) = lib() {
+                // SAFETY: свой указатель
+                unsafe { (l.x509_free)(self.0) };
+            }
         }
     }
 }
@@ -287,6 +310,9 @@ impl Cert {
 
     pub fn pem(&self) -> String {
         let Some(l) = lib() else { return String::new() };
+        if self.0.is_null() {
+            return String::new();
+        }
         // SAFETY: BIO в памяти
         unsafe {
             let b = (l.bio_new)((l.bio_s_mem)());
@@ -316,6 +342,9 @@ impl Cert {
     /// открытый ключ как SubjectPublicKeyInfo в DER: из него код сверки при сопряжении
     pub fn spki(&self) -> Vec<u8> {
         let Some(l) = lib() else { return vec![] };
+        if self.0.is_null() {
+            return vec![];
+        }
         // SAFETY: ключ сертификата заимствуется (get0), i2d как у der()
         unsafe {
             let k = (l.get0_pubkey)(self.0);
@@ -336,6 +365,9 @@ impl Cert {
     /// Common Name: у KDE Connect это id устройства
     pub fn cn(&self) -> String {
         let Some(l) = lib() else { return String::new() };
+        if self.0.is_null() {
+            return String::new();
+        }
         // SAFETY: всё заимствуется у сертификата и копируется в String
         unsafe {
             let name = (l.subject)(self.0);
@@ -422,9 +454,11 @@ unsafe impl Sync for Ctx {}
 
 impl Drop for Ctx {
     fn drop(&mut self) {
-        if let Some(l) = lib() {
-            // SAFETY: свой указатель
-            unsafe { (l.ctx_free)(self.0) };
+        if !self.0.is_null() {
+            if let Some(l) = lib() {
+                // SAFETY: свой указатель
+                unsafe { (l.ctx_free)(self.0) };
+            }
         }
     }
 }
@@ -453,20 +487,25 @@ impl Ctx {
 
 /// ждать готовности сокета: in — к чтению, иначе к записи. false — время вышло
 fn wait(fd: c_int, read: bool, until: Option<Instant>) -> bool {
-    let ms = match until {
-        Some(t) => {
-            let left = t.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return false;
+    loop {
+        let ms = match until {
+            Some(t) => {
+                let left = t.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return false;
+                }
+                left.as_millis().min(i32::MAX as u128) as c_int
             }
-            left.as_millis().min(i32::MAX as u128) as c_int
+            None => -1,
+        };
+        let mut p = libc::pollfd { fd, events: if read { libc::POLLIN } else { libc::POLLOUT }, revents: 0 };
+        // SAFETY: один pollfd на стеке
+        let r = unsafe { libc::poll(&mut p, 1, ms) };
+        if r < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
         }
-        None => -1,
-    };
-    let mut p = libc::pollfd { fd, events: if read { libc::POLLIN } else { libc::POLLOUT }, revents: 0 };
-    // SAFETY: один pollfd на стеке
-    let r = unsafe { libc::poll(&mut p, 1, ms) };
-    r > 0
+        return r > 0;
+    }
 }
 
 /// TLS поверх TCP. Сокет неблокирующий: чтение отдаёт WouldBlock, запись ждёт сама

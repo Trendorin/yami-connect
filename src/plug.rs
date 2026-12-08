@@ -8,16 +8,36 @@ use crate::proto::Packet;
 use crate::{tf, tr};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+
+static BG: Mutex<Vec<Child>> = Mutex::new(Vec::new());
 
 pub fn have(bin: &str) -> bool {
     yami_px::paths::find_exe(bin).is_some()
 }
 
-/// запустить и забыть: своя группа процессов, без терминала и stdin
-pub fn spawn(cmd: &mut Command) -> Option<std::process::Child> {
+/// подобрать завершившихся фоновых потомков, чтобы не копились зомби
+pub fn reap_children() {
+    if let Ok(mut v) = BG.lock() {
+        v.retain_mut(|c| !matches!(c.try_wait(), Ok(Some(_)) | Err(_)));
+    }
+}
+
+/// запустить и сохранить дескриптор для управления (звонок «найти меня»)
+pub fn spawn_keep(cmd: &mut Command) -> Option<Child> {
     use std::os::unix::process::CommandExt;
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0).spawn().ok()
+}
+
+/// запустить и забыть: своя группа процессов, без терминала и stdin; зомби подбираются в reap_children
+pub fn spawn(cmd: &mut Command) {
+    if let Some(c) = spawn_keep(cmd) {
+        if let Ok(mut v) = BG.lock() {
+            v.retain_mut(|x| !matches!(x.try_wait(), Ok(Some(_)) | Err(_)));
+            v.push(c);
+        }
+    }
 }
 
 /// вывод короткой команды (плееры, громкость): нет программы или ошибка — пусто
@@ -203,7 +223,7 @@ impl Hub {
         if let Some(s) = ring_sound() {
             let player = if have("pw-play") { "pw-play" } else { "paplay" };
             let script = format!("for i in 1 2 3 4 5 6 7 8 9 10; do {player} \"$0\" || sleep 1; done");
-            self.ringing = spawn(Command::new("sh").arg("-c").arg(script).arg(s));
+            self.ringing = spawn_keep(Command::new("sh").arg("-c").arg(script).arg(s));
         }
         let n = self.nt.show(&Note {
             summary: &tf!("{} ищет этот компьютер", "{} is looking for this computer", "{} está procurando este computador", name),
@@ -211,7 +231,7 @@ impl Hub {
             urgency: 2,
             ..Note::default()
         });
-        self.shown.insert(n, Shown::Find);
+        self.track_shown(n, Shown::Find);
     }
 
     pub fn stop_ringing(&mut self) {
@@ -264,7 +284,7 @@ impl Hub {
                         icon: "call-start",
                         ..Note::default()
                     });
-                    self.shown.insert(n, Shown::Call(id.to_string()));
+                    self.track_shown(n, Shown::Call(id.to_string()));
                     if let Some(d) = self.devs.get_mut(id) {
                         d.call_note = n;
                     }
@@ -433,7 +453,10 @@ impl Hub {
             self.nt.show(&Note { summary: &tf!("{}: файлы не открыть", "{}: files cannot be opened", "{}: não é possível abrir os arquivos", name), body: &e, ..Note::default() });
             return;
         }
-        let Some(d) = self.devs.get(id) else { return };
+        let Some(d) = self.devs.get_mut(id) else { return };
+        if d.mounting || d.mount.is_some() {
+            return;
+        }
         let Some(addr) = d.addr else { return };
         let (user, port, path) = (p.str("user").to_string(), p.int("port").unwrap_or(0), p.str("path").to_string());
         // имя входа и путь идут в одну строку sshfs «user@host:path»: без разделителей, ключей и
@@ -442,12 +465,13 @@ impl Hub {
         if user.is_empty() || !(1..=65535).contains(&port) || user.starts_with('-') || user.contains(['@', ':', '/', ' ']) || !plain(&user) || !plain(&path) {
             return;
         }
+        d.mounting = true;
         let password = p.str("password").to_string();
         let first = p.strings("multiPaths").into_iter().next().unwrap_or_else(|| path.clone());
         let at = crate::ipc::run_dir().join("yami-connect").join(id);
         let (tx, id) = (self.tx.clone(), id.to_string());
         std::thread::spawn(move || {
-            let r = mount(addr, port, &user, &path, &password, &at).map(|_| {
+            let r = mount(addr, port, &user, &path, password, &at).map(|_| {
                 let sub = first.strip_prefix(&path).unwrap_or("").trim_start_matches('/').to_string();
                 // папка, что показать, — внутри смонтированного телефона, не выше
                 if sub.is_empty() || sub.split('/').any(|c| c == "..") {
@@ -461,6 +485,9 @@ impl Hub {
     }
 
     pub fn mounted(&mut self, id: &str, r: Result<PathBuf, String>) {
+        if let Some(d) = self.devs.get_mut(id) {
+            d.mounting = false;
+        }
         match r {
             Ok(p) => {
                 let root = crate::ipc::run_dir().join("yami-connect").join(id);
@@ -487,7 +514,7 @@ fn show_folder(p: &Path) {
 }
 
 /// sshfs телефона: вход своим ключом (его знает телефон по сертификату) и паролем из пакета
-fn mount(addr: std::net::IpAddr, port: i64, user: &str, path: &str, password: &str, at: &Path) -> Result<(), String> {
+fn mount(addr: std::net::IpAddr, port: i64, user: &str, path: &str, mut password: String, at: &Path) -> Result<(), String> {
     use std::io::Write;
     let _ = std::fs::create_dir_all(at);
     let _ = std::fs::set_permissions(at.parent().unwrap_or(at), std::os::unix::fs::PermissionsExt::from_mode(0o700));
@@ -495,23 +522,40 @@ fn mount(addr: std::net::IpAddr, port: i64, user: &str, path: &str, password: &s
     // SAFETY: getuid/getgid без аргументов
     let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
     let key = crate::trust::key_path();
-    let mut c = Command::new("sshfs")
+    let spawn = Command::new("sshfs")
         .arg(format!("{user}@{host}:{path}"))
         .arg(at)
         .args(["-p", &port.to_string(), "-s", "-F", "/dev/null"])
         .arg("-o")
         .arg(format!("IdentityFile={}", key.display()))
-        .args(["-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "reconnect", "-o", "ServerAliveInterval=30", "-o", "password_stdin"])
+        .args([
+            "-o", "StrictHostKeyChecking=no",
+            "-o", "UserKnownHostsFile=/dev/null",
+            "-o", "ForwardAgent=no",
+            "-o", "ForwardX11=no",
+            "-o", "PermitLocalCommand=no",
+            "-o", "ClearAllForwardings=yes",
+            "-o", "reconnect",
+            "-o", "ServerAliveInterval=30",
+            "-o", "password_stdin",
+        ])
         .arg("-o")
         .arg(format!("uid={uid},gid={gid}"))
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| e.to_string())?;
+        .spawn();
+    let mut c = match spawn {
+        Ok(c) => c,
+        Err(e) => {
+            yami_px::ui::wipe(&mut password);
+            return Err(e.to_string());
+        }
+    };
     if let Some(mut i) = c.stdin.take() {
         let _ = writeln!(i, "{password}");
     }
+    yami_px::ui::wipe(&mut password);
     let out = c.wait_with_output().map_err(|e| e.to_string())?;
     if out.status.success() {
         Ok(())

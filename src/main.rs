@@ -77,7 +77,7 @@ fn ensure_running() -> bool {
         return true;
     }
     let Ok(me) = std::env::current_exe() else { return false };
-    if plug::spawn(std::process::Command::new(me).arg("run")).is_none() {
+    if plug::spawn_keep(std::process::Command::new(me).arg("run")).is_none() {
         return false;
     }
     for _ in 0..30 {

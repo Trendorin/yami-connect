@@ -3,7 +3,7 @@
 // всё состояние строкой при каждом изменении (так шелл рисует бар, всплывашку и виджет).
 
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -70,10 +70,27 @@ pub fn serve(tx: Sender<crate::hub::Ev>) -> Result<(), String> {
     Ok(())
 }
 
+/// максимальная длина одной команды IPC (1 МБ)
+const MAX_LINE: usize = 1 << 20;
+
+fn read_line_capped(r: &mut BufReader<UnixStream>, buf: &mut Vec<u8>) -> std::io::Result<Option<String>> {
+    buf.clear();
+    let n = r.take(MAX_LINE as u64 + 1).read_until(b'\n', buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > MAX_LINE {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "line too long"));
+    }
+    Ok(Some(String::from_utf8_lossy(buf).into_owned()))
+}
+
 fn client(s: UnixStream, tx: Sender<crate::hub::Ev>) {
+    let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
     let Ok(mut w) = s.try_clone() else { return };
-    for line in BufReader::new(s).lines() {
-        let Ok(line) = line else { return };
+    let mut rd = BufReader::new(s);
+    let mut raw = Vec::new();
+    while let Ok(Some(line)) = read_line_capped(&mut rd, &mut raw) {
         let Ok(cmd) = serde_json::from_str::<Value>(&line) else {
             let _ = writeln!(w, "{}", json!({"ok": false, "error": "not JSON"}));
             continue;

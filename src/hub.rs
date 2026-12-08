@@ -95,6 +95,7 @@ pub struct Dev {
     pub players: Vec<PhonePlayer>,
     pub player: String,
     pub mount: Option<PathBuf>,
+    pub mounting: bool,
     pub clip: String,
 }
 
@@ -120,6 +121,7 @@ impl Dev {
             players: vec![],
             player: String::new(),
             mount: None,
+            mounting: false,
             clip: String::new(),
         }
     }
@@ -289,6 +291,7 @@ pub fn run() -> i32 {
         fw_at: Instant::now(),
         quit: false,
     };
+    crate::notes::tidy_icons();
     h.main(rx);
     h.shutdown();
     0
@@ -393,6 +396,21 @@ impl Hub {
             self.battery_at = now;
             self.send_battery(false);
         }
+        crate::plug::reap_children();
+    }
+
+    /// запомнить показанное уведомление (0 не пишем, таблицу держим в разумных пределах)
+    pub fn track_shown(&mut self, id: u32, what: Shown) {
+        if id == 0 {
+            return;
+        }
+        if self.shown.len() >= 256 {
+            let drop_key = self.shown.keys().copied().min();
+            if let Some(k) = drop_key {
+                self.shown.remove(&k);
+            }
+        }
+        self.shown.insert(id, what);
     }
 
     pub fn paired(&self, id: &str) -> bool {
@@ -530,6 +548,7 @@ impl Hub {
             return;
         }
         d.link = None;
+        d.mounting = false;
         d.players.clear();
         d.call = None;
         if d.pair != Pair::No {
@@ -634,7 +653,7 @@ impl Hub {
                         urgency: 2,
                         ..Note::default()
                     });
-                    self.shown.insert(n, Shown::Pair(id.to_string()));
+                    self.track_shown(n, Shown::Pair(id.to_string()));
                     if let Some(d) = self.devs.get_mut(id) {
                         d.pair_note = n;
                     }
@@ -1054,7 +1073,7 @@ impl Hub {
                         image: crate::plug::is_image(&path).then(|| path.display().to_string()),
                         ..Note::default()
                     });
-                    self.shown.insert(n, Shown::File(path));
+                    self.track_shown(n, Shown::File(path));
                 }
             }
             Progress::Failed(e) => {
@@ -1089,5 +1108,6 @@ impl Hub {
             }
         }
         let _ = std::fs::remove_file(ipc::path());
+        crate::plug::reap_children();
     }
 }
