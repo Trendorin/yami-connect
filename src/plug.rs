@@ -439,22 +439,35 @@ impl Hub {
         if !have("sshfs") {
             return Err(tr("для файлов телефона нужен sshfs").into());
         }
-        let Some(d) = self.devs.get(id) else { return Err(tr("нет такого устройства").into()) };
+        if !self.paired(id) {
+            return Err(tr("нет такого устройства").into());
+        }
+        let Some(d) = self.devs.get_mut(id) else { return Err(tr("нет такого устройства").into()) };
         if let Some(m) = &d.mount {
             show_folder(m);
             return Ok(());
         }
-        d.send(&Packet::new("kdeconnect.sftp.request", json!({"startBrowsing": true}))).then_some(()).ok_or_else(|| tr("устройство этого не умеет").into())
+        if d.mounting.is_none() {
+            if !d.send(&Packet::new("kdeconnect.sftp.request", json!({"startBrowsing": true}))) {
+                return Err(tr("устройство этого не умеет").into());
+            }
+            d.browse_at = Some(std::time::Instant::now());
+        }
+        Ok(())
     }
 
     pub fn on_sftp(&mut self, id: &str, p: &Packet) {
+        let Some(d) = self.devs.get_mut(id) else { return };
+        // Ответ действителен только после недавнего запроса с этого компьютера.
+        if !d.browse_at.take().is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(30)) {
+            return;
+        }
         if p.has("errorMessage") {
-            let (name, e) = (self.devs.get(id).map(|d| d.name.clone()).unwrap_or_default(), p.str("errorMessage").to_string());
+            let (name, e) = (d.name.clone(), p.str("errorMessage").to_string());
             self.nt.show(&Note { summary: &tf!("{}: файлы не открыть", "{}: files cannot be opened", "{}: não é possível abrir os arquivos", name), body: &e, ..Note::default() });
             return;
         }
-        let Some(d) = self.devs.get_mut(id) else { return };
-        if d.mounting || d.mount.is_some() {
+        if d.mounting.is_some() || d.mount.is_some() {
             return;
         }
         let Some(addr) = d.addr else { return };
@@ -465,35 +478,40 @@ impl Hub {
         if user.is_empty() || !(1..=65535).contains(&port) || user.starts_with('-') || user.contains(['@', ':', '/', ' ']) || !plain(&user) || !plain(&path) {
             return;
         }
-        d.mounting = true;
+        self.next_id += 1;
+        let token = self.next_id;
+        d.mounting = Some(token);
         let password = p.str("password").to_string();
         let first = p.strings("multiPaths").into_iter().next().unwrap_or_else(|| path.clone());
-        let at = crate::ipc::run_dir().join("yami-connect").join(id);
+        let at = mount_path(id, token);
         let (tx, id) = (self.tx.clone(), id.to_string());
         std::thread::spawn(move || {
             let r = mount(addr, port, &user, &path, password, &at).map(|_| {
-                let sub = first.strip_prefix(&path).unwrap_or("").trim_start_matches('/').to_string();
                 // папка, что показать, — внутри смонтированного телефона, не выше
-                if sub.is_empty() || sub.split('/').any(|c| c == "..") {
-                    at.clone()
-                } else {
-                    at.join(sub)
-                }
+                let sub = Path::new(&first).strip_prefix(&path).unwrap_or(Path::new(""));
+                let root = at.canonicalize().unwrap_or_else(|_| at.clone());
+                root.join(sub).canonicalize().ok().filter(|p| p.starts_with(&root)).unwrap_or(root)
             });
-            let _ = tx.send(Ev::Mount(id, r));
+            if let Err(e) = tx.send(Ev::Mount(id, token, r)) {
+                if matches!(e.0, Ev::Mount(.., Ok(_))) {
+                    unmount(&at);
+                }
+            }
         });
     }
 
-    pub fn mounted(&mut self, id: &str, r: Result<PathBuf, String>) {
-        if let Some(d) = self.devs.get_mut(id) {
-            d.mounting = false;
-        }
+    pub fn mounted(&mut self, id: &str, token: u64, r: Result<PathBuf, String>) {
+        let root = mount_path(id, token);
+        let Some(d) = self.devs.get_mut(id).filter(|d| d.mounting == Some(token)) else {
+            if r.is_ok() {
+                unmount(&root);
+            }
+            return;
+        };
+        d.mounting = None;
         match r {
             Ok(p) => {
-                let root = crate::ipc::run_dir().join("yami-connect").join(id);
-                if let Some(d) = self.devs.get_mut(id) {
-                    d.mount = Some(root);
-                }
+                d.mount = Some(root);
                 show_folder(&p);
             }
             Err(e) => {
@@ -503,6 +521,10 @@ impl Hub {
         }
         self.dirty = true;
     }
+}
+
+fn mount_path(id: &str, token: u64) -> PathBuf {
+    crate::ipc::run_dir().join("yami-connect").join(format!("{id}-{}-{token}", std::process::id()))
 }
 
 fn show_folder(p: &Path) {

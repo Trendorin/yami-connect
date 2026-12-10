@@ -8,6 +8,7 @@ use crate::proto::Packet;
 use crate::{tf, tr};
 use serde_json::json;
 use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -15,23 +16,20 @@ use std::time::{Duration, SystemTime};
 const MAX_INCOMING: usize = 8;
 const MIN_FREE: u64 = 256 << 20;
 
-/// при неизвестном размере файла проверяет свободное место на диске каждые 8 МБ
+/// проверяет свободное место каждые 8 МБ, в том числе при одновременных передачах известного размера
 struct SpaceGuard<'a, W> {
     inner: W,
     dir: &'a Path,
-    check: bool,
     since: u64,
 }
 
 impl<W: Write> Write for SpaceGuard<'_, W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if self.check {
-            self.since += buf.len() as u64;
-            if self.since >= 8 << 20 {
-                self.since = 0;
-                if free_space(self.dir).is_some_and(|f| f < MIN_FREE) {
-                    return Err(std::io::Error::new(std::io::ErrorKind::StorageFull, tr("на диске не хватает места")));
-                }
+        self.since += buf.len() as u64;
+        if self.since >= 8 << 20 {
+            self.since = 0;
+            if free_space(self.dir).is_some_and(|f| f < MIN_FREE) {
+                return Err(std::io::Error::new(std::io::ErrorKind::StorageFull, tr("на диске не хватает места")));
             }
         }
         self.inner.write(buf)
@@ -55,10 +53,34 @@ fn create_empty(dir: &Path, name: &str) -> Result<PathBuf, String> {
     Err("could not pick a free file name".into())
 }
 
-/// перенести готовый .part в итоговое имя, не затирая файл, появившийся во время закачки
-fn publish_part(part: &Path, dir: &Path, base: &str) -> Result<PathBuf, String> {
+fn reserve_part(dir: &Path, name: &str) -> std::io::Result<(PathBuf, PathBuf, std::fs::File)> {
     for _ in 0..32 {
-        let fin = link::free_name(dir, base);
+        let fin = link::free_name(dir, name);
+        let part = link::part(&fin);
+        match std::fs::File::create_new(&part) {
+            Ok(f) => return Ok((part, fin, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists))
+}
+
+fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+    let from = std::ffi::CString::new(from.as_os_str().as_bytes())?;
+    let to = std::ffi::CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: оба пути — корректные строки C, AT_FDCWD разрешает абсолютные и относительные пути.
+    if unsafe { libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_NOREPLACE) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// перенести готовый .part в итоговое имя, не затирая файл, появившийся во время закачки
+fn publish_part(part: &Path, preferred: PathBuf, dir: &Path, base: &str) -> Result<PathBuf, String> {
+    let candidates = std::iter::once(preferred).chain(std::iter::repeat_with(|| link::free_name(dir, base)));
+    for fin in candidates.take(32) {
         match std::fs::hard_link(part, &fin) {
             Ok(()) => {
                 let _ = std::fs::remove_file(part);
@@ -66,9 +88,12 @@ fn publish_part(part: &Path, dir: &Path, base: &str) -> Result<PathBuf, String> 
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(_) => {
-                // ФС без hard_link (например, exFAT/FAT32): обычный rename
-                std::fs::rename(part, &fin).map_err(|e| e.to_string())?;
-                return Ok(fin);
+                // ФС без hard_link (например, exFAT/FAT32): переименование с запретом замены.
+                match rename_noreplace(part, &fin) {
+                    Ok(()) => return Ok(fin),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e.to_string()),
+                }
             }
         }
     }
@@ -133,21 +158,30 @@ impl Hub {
             return;
         }
         // пустой файл без данных — сразу готов
-        let Some(port) = p.port.filter(|_| size != 0) else {
+        if size == 0 {
             let r = create_empty(&dir, &name);
             let _ = self.tx.send(Ev::Xfer(xid, r.map(Progress::Done).unwrap_or_else(Progress::Failed)));
+            return;
+        }
+        let Some(port) = p.port else {
+            let _ = self.tx.send(Ev::Xfer(xid, Progress::Failed("missing payload port".into())));
             return;
         };
         let (ctx, tx) = (self.ctx.clone(), self.tx.clone());
         std::thread::spawn(move || {
-            let part = link::part(&path);
+            let (part, fin, mut f) = match reserve_part(&dir, &name) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = tx.send(Ev::Xfer(xid, Progress::Failed(e.to_string())));
+                    return;
+                }
+            };
             let r = (|| {
-                let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&part).map_err(|e| e.to_string())?;
                 let step = |pr: Progress| {
                     let _ = tx.send(Ev::Xfer(xid, pr));
                 };
                 {
-                    let mut guard = SpaceGuard { inner: &mut f, dir: &dir, check: size < 0, since: 0 };
+                    let mut guard = SpaceGuard { inner: &mut f, dir: &dir, since: 0 };
                     link::recv_into(&ctx, addr, port, &cert, size, &mut guard, &cancel, &step)?;
                 }
                 f.sync_all().map_err(|e| e.to_string())?;
@@ -155,7 +189,7 @@ impl Hub {
                     let _ = f.set_modified(SystemTime::UNIX_EPOCH + Duration::from_millis(ms as u64));
                 }
                 drop(f);
-                publish_part(&part, &dir, &shown)
+                publish_part(&part, fin, &dir, &name)
             })();
             if r.is_err() {
                 let _ = std::fs::remove_file(&part);
@@ -239,5 +273,28 @@ fn free_space(dir: &std::path::Path) -> Option<u64> {
     unsafe {
         let mut v: libc::statvfs = std::mem::zeroed();
         (libc::statvfs(c.as_ptr(), &mut v) == 0).then(|| v.f_bavail as u64 * v.f_frsize as u64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transfers_with_the_same_name_keep_both_files() {
+        let dir = yami_px::paths::private_tmp("yami-connect-share").unwrap();
+        let name = "report.txt";
+        let (first, first_name, mut a) = reserve_part(&dir, name).unwrap();
+        let (second, second_name, mut b) = reserve_part(&dir, name).unwrap();
+        a.write_all(b"first").unwrap();
+        b.write_all(b"second").unwrap();
+        drop((a, b));
+        let a = publish_part(&first, first_name, &dir, name).unwrap();
+        let b = publish_part(&second, second_name, &dir, name).unwrap();
+        assert_eq!(a, dir.join("report.txt"));
+        assert_eq!(b, dir.join("report (2).txt"));
+        assert_eq!(std::fs::read(a).unwrap(), b"first");
+        assert_eq!(std::fs::read(b).unwrap(), b"second");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -30,7 +30,7 @@ pub enum Ev {
     /// значок уведомления телефона докачан
     Icon(String, String, Option<PathBuf>),
     /// телефон смонтирован (или нет)
-    Mount(String, Result<PathBuf, String>),
+    Mount(String, u64, Result<PathBuf, String>),
     /// здешний плеер поменялся: телефон, что им управляет, узнает
     PcMedia(crate::media::PcPlayer),
     /// здесь скопировали текст (слежение за буфером при clipOut)
@@ -95,7 +95,8 @@ pub struct Dev {
     pub players: Vec<PhonePlayer>,
     pub player: String,
     pub mount: Option<PathBuf>,
-    pub mounting: bool,
+    pub browse_at: Option<Instant>,
+    pub mounting: Option<u64>,
     pub clip: String,
 }
 
@@ -121,7 +122,8 @@ impl Dev {
             players: vec![],
             player: String::new(),
             mount: None,
-            mounting: false,
+            browse_at: None,
+            mounting: None,
             clip: String::new(),
         }
     }
@@ -441,14 +443,14 @@ impl Hub {
             Ev::Did(d) => self.did(d),
             Ev::Xfer(id, p) => self.xfer(id, p),
             Ev::Send(id, ps) => {
-                if let Some(d) = self.devs.get(&id) {
+                if let Some(d) = self.devs.get(&id).filter(|_| self.paired(&id)) {
                     for p in &ps {
                         d.send(p);
                     }
                 }
             }
             Ev::Icon(dev, key, path) => self.note_icon(&dev, &key, path),
-            Ev::Mount(dev, r) => self.mounted(&dev, r),
+            Ev::Mount(dev, token, r) => self.mounted(&dev, token, r),
             Ev::PcMedia(p) => self.pc_media_changed(p),
             Ev::LocalClip(t) => self.local_clip(t),
         }
@@ -514,6 +516,8 @@ impl Hub {
         d.peer = peer;
         d.cert = Some(cert);
         d.addr = Some(addr);
+        d.browse_at = None;
+        d.mounting = None;
         self.dirty = true;
         if let Some(t) = self.trusted.get_mut(&id) {
             let (n, k, a) = (self.devs[&id].name.clone(), self.devs[&id].kind.clone(), addr.to_string());
@@ -548,7 +552,8 @@ impl Hub {
             return;
         }
         d.link = None;
-        d.mounting = false;
+        d.browse_at = None;
+        d.mounting = None;
         d.players.clear();
         d.call = None;
         if d.pair != Pair::No {
@@ -764,6 +769,8 @@ impl Hub {
             d.pair = Pair::No;
             d.battery = None;
             d.signal = None;
+            d.browse_at = None;
+            d.mounting = None;
             if let Some(l) = &d.link {
                 l.trust(false);
             }
@@ -938,6 +945,9 @@ impl Hub {
             _ => {}
         }
         let Some(id) = self.pick(cmd) else { return ok(Err(tr("ни одного устройства: открой KDE Connect на телефоне в той же сети").into())) };
+        if !self.paired(&id) && matches!(name, "send" | "text" | "clip") {
+            return ok(Err(tf!("устройство не сопряжено", "device is not paired", "o dispositivo não está pareado")));
+        }
         let online = self.devs.get(&id).is_some_and(|d| d.online());
         let need = |r: Result<(), String>| if online { r } else { Err(tr("устройство не на связи").into()) };
         let r = match name {
@@ -967,7 +977,11 @@ impl Hub {
             "clip" => need(self.send_clip(&id)),
             "browse" => need(self.browse(&id)),
             "unmount" => {
-                if let Some(m) = self.devs.get_mut(&id).and_then(|d| d.mount.take()) {
+                if let Some(m) = self.devs.get_mut(&id).and_then(|d| {
+                    d.browse_at = None;
+                    d.mounting = None;
+                    d.mount.take()
+                }) {
                     crate::plug::unmount(&m);
                     self.dirty = true;
                 }

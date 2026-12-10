@@ -291,7 +291,9 @@ pub fn free_name(dir: &Path, name: &str) -> PathBuf {
         base.pop();
     }
     let p = dir.join(&base);
-    if !p.exists() && !part(&p).exists() {
+    let missing = |p: &Path| std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    let vacant = |p: &Path| missing(p) && missing(&part(p));
+    if vacant(&p) {
         return p;
     }
     let (stem, ext) = match base.rsplit_once('.') {
@@ -300,7 +302,7 @@ pub fn free_name(dir: &Path, name: &str) -> PathBuf {
     };
     for n in 2..10_000 {
         let p = dir.join(format!("{stem} ({n}){ext}"));
-        if !p.exists() && !part(&p).exists() {
+        if vacant(&p) {
             return p;
         }
     }
