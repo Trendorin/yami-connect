@@ -1,6 +1,6 @@
 [package]
 name = "yami-connect"
-version = "3.0.0"
+version = "3.1.0"
 edition = "2021"
 description = "Your phone and your desktop on one network: the KDE Connect protocol without KDE Connect (files, notifications, clipboard, media, battery, find my phone)"
 license = "MIT"
