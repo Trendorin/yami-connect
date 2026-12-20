@@ -557,8 +557,9 @@ fn mount(addr: std::net::IpAddr, port: i64, user: &str, path: &str, mut password
             "-o", "ForwardX11=no",
             "-o", "PermitLocalCommand=no",
             "-o", "ClearAllForwardings=yes",
-            "-o", "reconnect",
+            "-o", "ConnectTimeout=10",
             "-o", "ServerAliveInterval=30",
+            "-o", "ServerAliveCountMax=3",
             "-o", "password_stdin",
         ])
         .arg("-o")

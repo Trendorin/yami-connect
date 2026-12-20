@@ -102,8 +102,9 @@ impl Notifier {
             }
         }
         let expire = if n.urgency >= 2 { 0i32 } else { -1 };
+        let summary = if self.markup { escape(n.summary) } else { n.summary.to_string() };
         let body = if self.markup { escape(n.body) } else { n.body.to_string() };
-        p.call_method("Notify", &(n.app, n.replaces, n.icon, n.summary, body.as_str(), actions, hints, expire)).ok().and_then(|r| r.body().deserialize::<u32>().ok()).unwrap_or(0)
+        p.call_method("Notify", &(n.app, n.replaces, n.icon, summary.as_str(), body.as_str(), actions, hints, expire)).ok().and_then(|r| r.body().deserialize::<u32>().ok()).unwrap_or(0)
     }
 
     pub fn close(&self, id: u32) {

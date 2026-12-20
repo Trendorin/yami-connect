@@ -97,15 +97,19 @@ fn run(mut tls: Tls, wake: OwnedFd, rx: Receiver<Out>, max: Arc<AtomicUsize>, up
             let mut b = [0u8; 64];
             // SAFETY: вычерпать байты побудки
             while unsafe { libc::read(wake.as_raw_fd(), b.as_mut_ptr().cast(), b.len()) } > 0 {}
-            while let Ok(o) = rx.try_recv() {
-                match o {
-                    Out::Line(l) => {
+            loop {
+                match rx.try_recv() {
+                    Ok(Out::Line(l)) => {
                         if tls.write_all(&l, Duration::from_secs(30)).is_err() {
                             break 'outer;
                         }
                     }
-                    Out::Close => break 'outer,
+                    Ok(Out::Close) | Err(std::sync::mpsc::TryRecvError::Disconnected) => break 'outer,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 }
+            }
+            if p[1].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+                break 'outer;
             }
         }
         if p[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {

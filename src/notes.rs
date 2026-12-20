@@ -85,19 +85,22 @@ impl Hub {
         if self.cfg.mute_apps.iter().any(|m| m.eq_ignore_ascii_case(&app)) {
             return;
         }
-        let title = p.str("title").to_string();
-        let text = if p.str("text").is_empty() { p.str("ticker").to_string() } else { p.str("text").to_string() };
+        let cap = |s: &str, max: usize| -> String { s.chars().take(max).collect() };
+        let app = cap(&app, 128);
+        let key = cap(&key, 256);
+        let title = cap(p.str("title"), 512);
+        let text = cap(if p.str("text").is_empty() { p.str("ticker") } else { p.str("text") }, 4096);
         if title.is_empty() && text.is_empty() {
             return;
         }
-        let actions = p.strings("actions");
+        let actions: Vec<String> = p.strings("actions").into_iter().take(8).map(|a| cap(&a, 128)).collect();
         let note = PhoneNote {
             key: key.clone(),
             app,
             title,
             text,
             time: p.int("time").map(|t| t / 1000).unwrap_or_else(crate::hub::now_s),
-            reply: p.str("requestReplyId").to_string(),
+            reply: cap(p.str("requestReplyId"), 256),
             actions,
             clearable: p.bool("isClearable"),
             icon: None,
