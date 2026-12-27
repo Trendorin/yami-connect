@@ -59,4 +59,5 @@ const DE: &[(&str, &str)] = &[
     ("{}: text copied to the clipboard", "{}: Text in die Zwischenablage kopiert"),
     ("{}: unpaired", "{}: entkoppelt"),
     ("{}: {} is calling", "{}: {} ruft an"),
+    ("device is not paired", "das Gerät ist nicht gekoppelt"),
 ];

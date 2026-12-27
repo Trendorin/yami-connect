@@ -59,4 +59,5 @@ const UK: &[(&str, &str)] = &[
     ("{}: text copied to the clipboard", "{}: текст у буфері обміну"),
     ("{}: unpaired", "{}: спарювання знято"),
     ("{}: {} is calling", "{}: дзвонить {}"),
+    ("device is not paired", "пристрій не спарено"),
 ];

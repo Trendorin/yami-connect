@@ -59,4 +59,5 @@ const PL: &[(&str, &str)] = &[
     ("{}: text copied to the clipboard", "{}: tekst skopiowany do schowka"),
     ("{}: unpaired", "{}: rozparowano"),
     ("{}: {} is calling", "{}: dzwoni {}"),
+    ("device is not paired", "urządzenie nie jest sparowane"),
 ];

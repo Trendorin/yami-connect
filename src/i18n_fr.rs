@@ -59,4 +59,5 @@ const FR: &[(&str, &str)] = &[
     ("{}: text copied to the clipboard", "{} : texte copié dans le presse-papiers"),
     ("{}: unpaired", "{} : désappairé"),
     ("{}: {} is calling", "{} : {} appelle"),
+    ("device is not paired", "l'appareil n'est pas associé"),
 ];
